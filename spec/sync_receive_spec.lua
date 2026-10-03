@@ -2930,10 +2930,7 @@ describe("Sync receive and intake", function()
             }
         end
 
-        local function stampOf(key)
-            local t = GBL:GetSyncStateForTests().lastSmallerPull
-            return t and t[key]
-        end
+        local function stampOf(key) return Sync.pullStampOf(GBL, key) end
 
         before_each(function()
             GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")

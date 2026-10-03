@@ -1331,31 +1331,23 @@ describe("Sync HELLO", function()
     -- Holding more records says which side holds more, not that it holds
     -- everything the other side does. The store with the most records in the
     -- guild skipped every peer for four months, so a record only a smaller
-    -- store held never reached it. It now pulls from a smaller peer whose hash
-    -- differs, once per peer per GBL.SYNC_SMALLER_PEER_PULL_INTERVAL, and only
-    -- when the pull could go out now. A round where it could not is the round
-    -- it was before, nudge included.
+    -- store held never reached it. That store now pulls from a smaller peer
+    -- whose hash differs, once per peer per GBL.SYNC_SMALLER_PEER_PULL_INTERVAL,
+    -- and only when the pull could go out now. Only the store nobody recently
+    -- heard from is ahead of does this: everyone else is still catching up to
+    -- it and gets the smaller peers' records from it. A round where the pull
+    -- does not go is the round it was before, and a round where it goes keeps
+    -- its nudge.
     ---------------------------------------------------------------------------
 
     describe("pull from a smaller peer (#345)", function()
-        local function interval()
-            assert.is_number(GBL.SYNC_SMALLER_PEER_PULL_INTERVAL,
-                "the pull interval should be exported for specs to read")
-            return GBL.SYNC_SMALLER_PEER_PULL_INTERVAL
-        end
-
-        local function stamps()
-            local t = GBL:GetSyncStateForTests().lastSmallerPull
-            assert.is_table(t, "sync state should keep one pull stamp per peer")
-            return t
-        end
-
-        -- Read without asserting the table, for the rounds that must leave
+        local function interval() return Sync.pullInterval(GBL) end
+        local function stamps() return Sync.pullStamps(GBL) end
+        -- Read without requiring the table, for the rounds that must leave
         -- the stamp alone: they hold before the fix as well as after it.
-        local function stampOf(key)
-            local t = GBL:GetSyncStateForTests().lastSmallerPull
-            return t and t[key]
-        end
+        local function stampOf(key) return Sync.pullStampOf(GBL, key) end
+        local function requestsTo(target) return Sync.requestsTo(GBL, target) end
+        local function logged(text) return Sync.logged(GBL, text) end
 
         local function hello(fields)
             fields = fields or {}
@@ -1379,22 +1371,21 @@ describe("Sync HELLO", function()
             local found = {}
             for _, e in ipairs(GBL:GetAuditTrail()) do
                 if e.message and e.message:find("HELLO round ", 1, true) then
-                    found[#found + 1] = e.message
+                    found[#found + 1] = e
                 end
             end
             assert.equals(1, #found, "expected exactly one round line, got " .. #found)
-            return found[1]
+            assert.equals("INFO", found[1].level,
+                "the round line has to be INFO or a shared capture never sees it")
+            return found[1].message
         end
 
-        local function requestsTo(target)
-            return #Sync.messagesOfType(GBL, "SYNC_REQUEST", target)
-        end
-
-        local function logged(text)
-            for _, e in ipairs(GBL:GetAuditTrail()) do
-                if e.message and e.message:find(text, 1, true) then return true end
-            end
-            return false
+        -- A guildmate holding more than this store, heard from just now.
+        local function largerPeerHeard(name)
+            GBL:UpdatePeer(name, {
+                version = GBL.version, minSyncVersion = GBL.MIN_SYNC_VERSION,
+                txCount = 99, dataHash = 54321,
+            })
         end
 
         -- A record no fixture here holds, valid enough to be stored.
@@ -1537,9 +1528,12 @@ describe("Sync HELLO", function()
             assert.is_nil(stampOf("OfficerB"))
         end)
 
-        -- When we pull, the smaller peer gets no nudge, and needs none: its own
-        -- check after serving us finds us holding more and asks.
-        it("pulls instead of nudging when the reply gate held the reply", function()
+        -- The pull does not replace the nudge. The first cut dropped it on the
+        -- ground that the smaller peer's own check after serving us would ask,
+        -- and the code review showed three ways that check never runs: an
+        -- empty serve returns without FinishSending, a BUSY refuses the
+        -- request, and a request can be lost. The peer is behind us either way.
+        it("pulls and still nudges when the reply gate held the reply", function()
             GBL:GetSyncStateForTests().lastHelloReplyHash["OfficerB"] =
                 GBL:GetDataHash(guildData)
 
@@ -1549,10 +1543,73 @@ describe("Sync HELLO", function()
             local line = roundLine()
             assert.is_truthy(line:find("reply=hash-suppressed", 1, true), line)
             assert.is_truthy(line:find("verdict=requested", 1, true), line)
-            assert.is_false(logged("Nudged behind peer"), "a pull is not also a nudge")
-            assert.equals(0, #Sync.messagesOfType(GBL, "HELLO", "OfficerB"))
-            assert.is_nil(GBL:GetSyncStateForTests().lastSupersetNudge["OfficerB"],
-                "the nudge throttle stays free for the next round that needs it")
+            assert.is_truthy(line:find("nudge=sent", 1, true), line)
+            assert.is_true(logged("Nudged behind peer"))
+            assert.equals(1, #Sync.messagesOfType(GBL, "HELLO", "OfficerB"),
+                "the behind peer still gets its nudge")
+            assert.equals(MockWoW.serverTime,
+                GBL:GetSyncStateForTests().lastSupersetNudge["OfficerB"])
+        end)
+
+        -- Only the store nobody is ahead of pulls downward. A store still
+        -- catching up to a larger peer gets the smaller peers' records from it,
+        -- and its receive slot is better spent on that larger peer.
+        it("does not pull while a peer heard from lately holds more", function()
+            largerPeerHeard("OfficerC")
+            GBL:ClearLog("sync")
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-skip", 1, true))
+            assert.is_nil(stampOf("OfficerB"))
+        end)
+
+        it("pulls once the peer that held more has gone quiet", function()
+            largerPeerHeard("OfficerC")
+            MockWoW.serverTime = MockWoW.serverTime + GBL.SYNC_PEER_STALE_SECONDS + 1
+            GBL:ClearLog("sync")
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(1, requestsTo("OfficerB"))
+        end)
+
+        it("counts no peer that holds more on a version it cannot sync with", function()
+            GBL:UpdatePeer("OfficerC", {
+                version = "0.20.0", minSyncVersion = "0.20.0",
+                txCount = 99, dataHash = 54321,
+            })
+            GBL:ClearLog("sync")
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(1, requestsTo("OfficerB"))
+        end)
+
+        it("does not pull from a peer that advertises no records", function()
+            GBL:HandleHello("OfficerB", hello{ txCount = 0, dataHash = 0 })
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-skip", 1, true))
+            assert.is_nil(stampOf("OfficerB"))
+        end)
+
+        -- Two sessions over one pair at once: the peer would serve us from a
+        -- store we are still filling.
+        it("does not pull from the peer it is sending to", function()
+            GBL:HandleSyncRequest("OfficerB", {
+                version = GBL.version, sinceTimestamp = 0,
+                protocolVersion = GBL.SYNC_PROTOCOL_VERSION, guild = "Test Guild",
+            })
+            assert.is_true(GBL:GetSyncStatus().sending)
+            GBL:ClearLog("sync")
+            MockAce.sentCommMessages = {}
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_nil(stampOf("OfficerB"))
         end)
 
         -- The nudge's rule: a peer we could not reach is not worth trying again

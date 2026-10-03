@@ -190,6 +190,50 @@ function M.holdSmallerPull(GBL, peer)
     state.lastSmallerPull[peer] = MockWoW.serverTime
 end
 
+--- The exported pull interval (#345), failing if it is not exported.
+-- @param GBL table The addon object
+-- @return number Seconds between pulls from one smaller peer
+function M.pullInterval(GBL)
+    assert(type(GBL.SYNC_SMALLER_PEER_PULL_INTERVAL) == "number",
+        "the pull interval should be exported for specs to read")
+    return GBL.SYNC_SMALLER_PEER_PULL_INTERVAL
+end
+
+--- The live table of pull stamps (#345), failing if there is none.
+-- @param GBL table The addon object
+-- @return table peerKey -> GetServerTime() of the last pull
+function M.pullStamps(GBL)
+    local t = GBL:GetSyncStateForTests().lastSmallerPull
+    assert(type(t) == "table", "sync state should keep one pull stamp per peer")
+    return t
+end
+
+--- One peer's pull stamp, or nil, without requiring the table, for rounds that
+-- must leave the stamp alone whether or not the table exists.
+-- @param GBL table The addon object
+-- @param key string The peer, as CanonicalPeerKey gives it
+function M.pullStampOf(GBL, key)
+    local t = GBL:GetSyncStateForTests().lastSmallerPull
+    return t and t[key]
+end
+
+--- How many SYNC_REQUESTs went to one peer since sentCommMessages was cleared.
+-- @param GBL table The addon object
+-- @param target string The peer
+function M.requestsTo(GBL, target)
+    return #M.messagesOfType(GBL, "SYNC_REQUEST", target)
+end
+
+--- Whether any sync log line contains a piece of text.
+-- @param GBL table The addon object
+-- @param text string Plain text to look for
+function M.logged(GBL, text)
+    for _, e in ipairs(GBL:GetAuditTrail()) do
+        if e.message and e.message:find(text, 1, true) then return true end
+    end
+    return false
+end
+
 --- Fire the latest uncancelled receive timeout timer (any delay).
 -- With NACK backoff, delays change (20→30→45), so we can't match on exact delay.
 -- Finds the last (newest) uncancelled ticker and fires it.

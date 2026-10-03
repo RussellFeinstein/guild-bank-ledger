@@ -507,7 +507,10 @@ describe("Sync session lifecycle", function()
 
             GBL:DisableSync()
 
-            assert.is_nil(next(GBL:GetSyncStateForTests().lastSmallerPull or {}),
+            -- An empty table, not a missing one: the pull gate indexes it.
+            local stamps = GBL:GetSyncStateForTests().lastSmallerPull
+            assert.is_table(stamps)
+            assert.is_nil(next(stamps),
                 "a disabled client should start the next session with no stamps")
         end)
 
@@ -516,8 +519,9 @@ describe("Sync session lifecycle", function()
 
             GBL:ResetSyncState()
 
-            assert.is_nil(next(GBL:GetSyncStateForTests().lastSmallerPull or {}),
-                "a reset should leave no stamps behind")
+            local stamps = GBL:GetSyncStateForTests().lastSmallerPull
+            assert.is_table(stamps)
+            assert.is_nil(next(stamps), "a reset should leave no stamps behind")
         end)
 
         it("rejects messages from a different guild", function()
