@@ -603,21 +603,54 @@ local function combatGateReason(withZone)
     return nil
 end
 
---- Whether to pull now from a peer holding fewer records than we do (#345).
--- Holding more says which side holds more, not that it holds every record the
--- other does, and the store holding the most went months without asking
--- anyone. So both superset sites pull from such a peer once per
--- SMALLER_PEER_PULL_INTERVAL. True only when the pull could go out right now:
--- a round where it could not stays the round it was, nudge included, and does
--- not spend the interval.
+--- Whether a pull from a peer holding fewer records than we do could go out
+-- right now (#345). Holding more says which side holds more, not that it holds
+-- every record the other does, and the store holding the most went months
+-- without asking anyone. Not from a peer advertising no records, which has
+-- nothing to send, nor from the peer we are sending to, which would serve us
+-- from a store we are still filling. A round where this is false stays the
+-- round it was and does not spend the interval.
 -- @param peerKey string The peer, canonicalised
+-- @param remoteCount number The record count the peer advertised
 -- @return boolean
-local function smallerPeerPullDue(self, peerKey)
+local function smallerPeerPullAllowed(self, peerKey, remoteCount)
+    if (remoteCount or 0) <= 0 then return false end
     if syncState.receiving then return false end
+    if syncState.sending and syncState.sendTarget == peerKey then return false end
     if not self.db.profile.sync.autoSync then return false end
     if self:IsPeerBusy(peerKey) then return false end
-    if InCombatLockdown and InCombatLockdown() then return false end
-    if isSyncPaused() then return false end
+    if combatGateReason(true) then return false end
+    return true
+end
+
+--- Whether a peer heard from lately, on a version we sync with, holds more
+-- records than we do. Only the store nobody is ahead of pulls at a HELLO:
+-- everyone else is still catching up to it and gets the smaller peers' records
+-- from it, and a receive slot spent on a smaller peer is one not spent on it.
+-- @param localCount number Our record count
+-- @return boolean
+local function peerAheadOfUs(self, localCount)
+    local now = GetServerTime()
+    for _, info in pairs(syncState.peers) do
+        if (info.txCount or 0) > localCount
+            and now - (info.lastSeen or 0) <= PEER_STALE_SECONDS
+            and self:IsVersionCompatible(info.version, info.minSyncVersion) then
+            return true
+        end
+    end
+    return false
+end
+
+--- Whether HandleHello pulls from a peer holding fewer records: the pull could
+-- go out now, nobody is ahead of us, and SMALLER_PEER_PULL_INTERVAL has passed
+-- since the last pull from that peer.
+-- @param peerKey string The peer, canonicalised
+-- @param remoteCount number The record count the peer advertised
+-- @param localCount number Our record count
+-- @return boolean
+local function smallerPeerPullDue(self, peerKey, remoteCount, localCount)
+    if not smallerPeerPullAllowed(self, peerKey, remoteCount) then return false end
+    if peerAheadOfUs(self, localCount) then return false end
     local last = syncState.lastSmallerPull[peerKey]
     return last == nil or GetServerTime() - last >= SMALLER_PEER_PULL_INTERVAL
 end
@@ -1438,24 +1471,13 @@ function GBL:HandleHello(sender, data)
     local syncReason
     if localDataHash and data.dataHash ~= localDataHash then
         if localCount > remoteCount then
-            -- We have strictly more records. That says which side holds more,
-            -- not that we hold every record they do, and a store that never
-            -- asks anyone smaller never gets a record only they hold (#345).
-            -- So once per interval we pull from them anyway. No nudge with the
-            -- pull: their own check after serving us finds us holding more and
-            -- asks. A round where the pull could not go out now skips below,
-            -- exactly as before.
-            local pullKey = self:CanonicalPeerKey(sender)
-            if smallerPeerPullDue(self, pullKey) then
-                -- Stamped whether or not the request leaves, as the nudge is.
-                syncState.lastSmallerPull[pullKey] = GetServerTime()
-                emitRound("requested", "trigger=smaller-peer")
-                self:RequestSync(sender, guildData.syncState.lastSyncTimestamp or 0)
-                return
-            end
-
-            -- Otherwise the peer will request from us. The correlation a
-            -- stall diagnosis needs is on the round line: verdict
+            -- We have strictly more records, so the peer will request from
+            -- us. That says which side holds more, not that we hold every
+            -- record they do, and a store that never asks anyone smaller never
+            -- gets a record only they hold (#345), so after the nudge below
+            -- the store nobody is ahead of pulls from them too, once per
+            -- interval. The correlation a stall diagnosis needs is on the
+            -- round line: verdict
             -- superset-skip together with reply=hash-suppressed, and no
             -- SYNC_REQUEST following from this peer, is the silent hash-gate
             -- deadlock confirmed.
@@ -1469,7 +1491,7 @@ function GBL:HandleHello(sender, data)
             -- sync-active means we are mid-session anyway.
             local nudged = false
             if roundReply == "hash-suppressed" then
-                local nudgeKey = self:CanonicalPeerKey(sender)
+                local nudgeKey = roundPeer
                 local nudgeNow = GetServerTime()
                 if nudgeNow - (syncState.lastSupersetNudge[nudgeKey] or 0)
                         >= SUPERSET_NUDGE_THROTTLE then
@@ -1483,6 +1505,18 @@ function GBL:HandleHello(sender, data)
                             .. " to pull (superset, hash-gate bypass)")
                     end
                 end
+            end
+            -- The pull keeps the nudge: the peer is behind us either way, and
+            -- its own check after serving us never runs when the serve is
+            -- empty, refused or lost. A round where the pull does not go stays
+            -- the round it was and does not spend the interval.
+            if smallerPeerPullDue(self, roundPeer, remoteCount, localCount) then
+                -- Stamped whether or not the request leaves, as the nudge is.
+                syncState.lastSmallerPull[roundPeer] = GetServerTime()
+                emitRound("requested", "trigger=smaller-peer"
+                    .. (nudged and " nudge=sent" or ""))
+                self:RequestSync(sender, guildData.syncState.lastSyncTimestamp or 0)
+                return
             end
             emitRound(nudged and "superset-nudge" or "superset-skip")
             return
@@ -3816,6 +3850,11 @@ function GBL:FinishSending(abortCause)
     self:AddAuditEntry("Wire-to-ACK for " .. target .. ": " .. latencySummary
         .. ", timeout " .. ACK_TIMEOUT .. "s")
 
+    -- Read before the teardown zeroes it: the check below pulls from a
+    -- smaller peer only after a session that ran to the end (#345).
+    local wholeSession = abortCause == nil
+        and (syncState.sendRemainingBuckets or 0) == 0
+
     syncState.sending = false
     syncState.sendTarget = nil
     syncState.sendChunks = {}
@@ -3873,12 +3912,19 @@ function GBL:FinishSending(abortCause)
             if peerInfo.dataHash ~= localHash
                 or remoteTxCount ~= localCount then
                 if localCount > remoteTxCount
+                    and wholeSession
                     and peerInfo.dataHash ~= localHash
-                    and smallerPeerPullDue(self, cleanTarget) then
-                    -- HandleHello's pull from a smaller peer (#345), through
-                    -- the same stamp, so the two sites pull from one peer once
-                    -- per interval between them. A count difference alone is
-                    -- not enough: with equal hashes there is nothing to pull.
+                    and smallerPeerPullAllowed(self, cleanTarget, remoteTxCount) then
+                    -- A pull from a smaller peer (#345), only after a session
+                    -- that ran to the end with nothing held back. The peer now
+                    -- holds every record we have in the buckets that differed,
+                    -- so whatever still differs is theirs, and if nothing does
+                    -- the answer is one empty chunk. That is evidence rather
+                    -- than a guess, so it neither waits out the interval nor
+                    -- needs us to be the store nobody is ahead of. It stamps,
+                    -- so their next HELLO does not pull again straight after.
+                    -- A count difference alone is not enough: with equal
+                    -- hashes there is nothing to pull.
                     syncState.lastSmallerPull[cleanTarget] = GetServerTime()
                     self:AddAuditEntry("Bidirectional check: hashes still differ with "
                         .. cleanTarget .. " (local=" .. localCount .. " > remote="
