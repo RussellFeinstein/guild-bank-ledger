@@ -402,6 +402,246 @@ describe("Sync convergence", function()
     end)
 
     ---------------------------------------------------------------------------
+    -- Pull from a smaller peer after a send (#345)
+    --
+    -- The check after a send skipped a peer holding fewer records for the same
+    -- reason HandleHello did, and both now pull from it once per interval. The
+    -- two sites share one stamp per peer, so between them they pull once.
+    ---------------------------------------------------------------------------
+
+    describe("pull from a smaller peer after a send (#345)", function()
+        local function interval()
+            assert.is_number(GBL.SYNC_SMALLER_PEER_PULL_INTERVAL,
+                "the pull interval should be exported for specs to read")
+            return GBL.SYNC_SMALLER_PEER_PULL_INTERVAL
+        end
+
+        local function stamps()
+            local t = GBL:GetSyncStateForTests().lastSmallerPull
+            assert.is_table(t, "sync state should keep one pull stamp per peer")
+            return t
+        end
+
+        local function stampOf(key)
+            local t = GBL:GetSyncStateForTests().lastSmallerPull
+            return t and t[key]
+        end
+
+        local function logged(text)
+            for _, e in ipairs(GBL:GetAuditTrail()) do
+                if e.message and e.message:find(text, 1, true) then return true end
+            end
+            return false
+        end
+
+        local function requestsTo(target)
+            return #Sync.messagesOfType(GBL, "SYNC_REQUEST", target)
+        end
+
+        -- Serve PeerA a session, end it, and run the check that follows.
+        local function serveAndCheck()
+            GBL:HandleSyncRequest("PeerA", request{
+                sinceTimestamp = 0,
+                protocolVersion = GBL.SYNC_PROTOCOL_VERSION,
+                guild = "Test Guild",
+            })
+            MockWoW.pendingTimers = {}
+            GBL:FinishSending()
+            GBL:ClearLog("sync")
+            MockAce.sentCommMessages = {}
+            for i = #MockWoW.pendingTimers, 1, -1 do
+                local t = MockWoW.pendingTimers[i]
+                if t.delay == 0.5 and not t.cancelled then
+                    t.callback()
+                    return
+                end
+            end
+            error("FinishSending did not schedule the bidirectional check", 2)
+        end
+
+        before_each(function()
+            GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
+            for i = 1, 10 do
+                table.insert(guildData.transactions, {
+                    type = "deposit", player = "P1", tab = 1, itemID = 100 + i,
+                    classID = 0, subclassID = 0, count = 1,
+                    timestamp = 1000 * 3600 + i, id = "pull345_" .. i .. ":277:0",
+                    _occurrence = 0, scanTime = 1000 * 3600 + i, scannedBy = "OfficerA",
+                })
+                guildData.seenTxHashes["pull345_" .. i .. ":277:0"] = 1000 * 3600 + i
+            end
+            -- Fewer records than we hold, and a hash that cannot be ours.
+            GBL:UpdatePeer("PeerA", { version = GBL.version, txCount = 3, dataHash = 999 })
+        end)
+
+        it("pulls from a smaller peer whose hash still differs", function()
+            serveAndCheck()
+
+            assert.is_true(GBL:GetSyncStatus().receiving,
+                "the check after a send should pull from a smaller peer whose hash differs")
+            assert.equals(1, requestsTo("PeerA"))
+            assert.is_true(logged("pulling from the smaller peer"))
+            assert.equals(MockWoW.serverTime, stamps()["PeerA"])
+        end)
+
+        it("skips and nudges inside the pull interval, as before", function()
+            local stamp = MockWoW.serverTime - interval() + 1
+            stamps()["PeerA"] = stamp
+
+            serveAndCheck()
+
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            assert.equals(0, requestsTo("PeerA"))
+            assert.is_true(logged("skipped - likely superset"))
+            assert.equals(1, #Sync.messagesOfType(GBL, "HELLO", "PeerA"),
+                "the behind peer still gets its nudge")
+            assert.equals(stamp, stamps()["PeerA"])
+        end)
+
+        -- The branch is entered on a count difference alone, and a count says
+        -- nothing about which records either side holds that the other lacks.
+        -- Without a hash difference there is nothing to pull.
+        it("does not pull when the hashes match", function()
+            GBL:HandleSyncRequest("PeerA", request{
+                sinceTimestamp = 0,
+                protocolVersion = GBL.SYNC_PROTOCOL_VERSION,
+                guild = "Test Guild",
+            })
+            MockWoW.pendingTimers = {}
+            GBL:FinishSending()
+            GBL:UpdatePeer("PeerA", {
+                version = GBL.version, txCount = 3, dataHash = GBL:GetDataHash(guildData),
+            })
+            MockAce.sentCommMessages = {}
+            for i = #MockWoW.pendingTimers, 1, -1 do
+                local t = MockWoW.pendingTimers[i]
+                if t.delay == 0.5 and not t.cancelled then t.callback() break end
+            end
+
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            assert.equals(0, requestsTo("PeerA"))
+            assert.is_nil(stampOf("PeerA"))
+        end)
+
+        it("leaves the check alone after a pull from a HELLO in the same interval", function()
+            GBL:HandleHello("PeerA", {
+                version = GBL.version, minSyncVersion = GBL.MIN_SYNC_VERSION,
+                protocolVersion = GBL.SYNC_PROTOCOL_VERSION, guild = "Test Guild",
+                txCount = 3, dataHash = 999, lastScanTime = 1000,
+            })
+            assert.equals(MockWoW.serverTime, stamps()["PeerA"],
+                "the HELLO should have pulled and stamped")
+            GBL:FinishReceiving("PeerA")
+
+            serveAndCheck()
+
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            assert.equals(0, requestsTo("PeerA"))
+        end)
+
+        it("leaves the next HELLO alone after a pull from the check in the same interval", function()
+            serveAndCheck()
+            assert.equals(MockWoW.serverTime, stamps()["PeerA"],
+                "the check should have pulled and stamped")
+            GBL:FinishReceiving("PeerA")
+            MockAce.sentCommMessages = {}
+
+            GBL:HandleHello("PeerA", {
+                version = GBL.version, minSyncVersion = GBL.MIN_SYNC_VERSION,
+                protocolVersion = GBL.SYNC_PROTOCOL_VERSION, guild = "Test Guild",
+                txCount = 3, dataHash = 999, lastScanTime = 1000,
+            })
+
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            assert.equals(0, requestsTo("PeerA"))
+        end)
+    end)
+
+    ---------------------------------------------------------------------------
+    -- A record only the smaller store holds (#345), end to end
+    --
+    -- One addon instance plays both stores in turn, the way the sender-wins
+    -- case above plays two peers: the larger store asks, the smaller one
+    -- answers that exact request through its real serve, and the larger one
+    -- takes what comes back. Before #345 the first step never happened.
+    ---------------------------------------------------------------------------
+
+    describe("a record only the smaller store holds (#345)", function()
+        local function rec(player, itemID, hour)
+            return {
+                type = "deposit", player = player, itemID = itemID,
+                classID = 0, subclassID = 1, count = 1, tab = 1,
+                timestamp = 3600 * hour,
+                id = ("deposit|%s|%d|1|1|%d:0"):format(player, itemID, hour),
+                _occurrence = 0,
+            }
+        end
+
+        local function install(records)
+            guildData.transactions = {}
+            guildData.moneyTransactions = {}
+            guildData.seenTxHashes = {}
+            for _, r in ipairs(records) do
+                local copy = {}
+                for k, v in pairs(r) do copy[k] = v end
+                table.insert(guildData.transactions, copy)
+                guildData.seenTxHashes[copy.id] = copy.timestamp
+            end
+            GBL:ResetHashCache()
+        end
+
+        it("reaches the larger store through the pull", function()
+            GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
+            local larger = {
+                rec("Thrall-TestRealm", 11111, 475100),
+                rec("Jaina-TestRealm", 22222, 475200),
+                rec("Arthas-TestRealm", 33333, 475300),
+            }
+            local onlySmaller = rec("Varian-TestRealm", 77777, 475400)
+
+            install({ onlySmaller })
+            local smallerHash = GBL:GetDataHash(guildData)
+            install(larger)
+            MockAce.sentCommMessages = {}
+
+            -- The larger store hears the smaller one and asks it.
+            GBL:HandleHello("PeerS", {
+                version = GBL.version, minSyncVersion = GBL.MIN_SYNC_VERSION,
+                protocolVersion = GBL.SYNC_PROTOCOL_VERSION, guild = "Test Guild",
+                txCount = 1, dataHash = smallerHash, lastScanTime = 1000,
+            })
+            local requests = Sync.messagesOfType(GBL, "SYNC_REQUEST", "PeerS")
+            assert.equals(1, #requests, "the larger store should ask the smaller one")
+            local ask = requests[1].data
+
+            -- The smaller store answers that request.
+            local largerTx, largerSeen = guildData.transactions, guildData.seenTxHashes
+            install({ onlySmaller })
+            MockAce.sentCommMessages = {}
+            Sync.serveRequest(GBL, "PeerL", ask)
+            Sync.drainSend(GBL, "PeerL")
+            local chunks = Sync.messagesOfType(GBL, "SYNC_DATA", "PeerL")
+            assert.is_true(#chunks > 0, "the smaller store should have sent something")
+
+            -- Back to the larger store, still receiving from PeerS.
+            guildData.transactions, guildData.seenTxHashes = largerTx, largerSeen
+            guildData.moneyTransactions = {}
+            GBL:ResetHashCache()
+            MockWoW.pendingTimers = {}
+            assert.is_true(GBL:GetSyncStatus().receiving)
+            for _, c in ipairs(chunks) do GBL:HandleSyncData("PeerS", c.data) end
+
+            local found = false
+            for _, tx in ipairs(guildData.transactions) do
+                if tx.player == "Varian-TestRealm" and tx.itemID == 77777 then found = true end
+            end
+            assert.is_true(found, "the record only the smaller store held should arrive")
+            assert.equals(4, #guildData.transactions)
+            assert.is_false(GBL:GetSyncStatus().receiving)
+        end)
+    end)
+
+    ---------------------------------------------------------------------------
     -- End-to-end sync convergence (L20)
     ---------------------------------------------------------------------------
 

@@ -2902,4 +2902,88 @@ describe("Sync receive and intake", function()
             end)
         end)
     end)
+
+    ---------------------------------------------------------------------------
+    -- The smaller-peer pull stamp after a receive (#345)
+    --
+    -- A pull that leaves records we did not hold lifts that peer's stamp, so
+    -- its next HELLO pulls again. "Leaves" is counted after the post-sync
+    -- cleanup and the twin check: a pull whose records those take straight
+    -- back stored nothing, and lifting the stamp then would pull from that
+    -- peer back to back for good.
+    ---------------------------------------------------------------------------
+
+    describe("the smaller-peer pull stamp after a receive (#345)", function()
+        local NEW_ID = "deposit|Varian-TestRealm|77777|1|1|475400:0"
+
+        local function chunkWith(id)
+            return {
+                chunk = 1, totalChunks = 1,
+                transactions = {
+                    {
+                        type = "deposit", player = "Varian-TestRealm", itemID = 77777,
+                        classID = 0, subclassID = 1, count = 1, tab = 1,
+                        timestamp = 3600 * 475400, id = id, _occurrence = 0,
+                    },
+                },
+                moneyTransactions = {},
+            }
+        end
+
+        local function stampOf(key)
+            local t = GBL:GetSyncStateForTests().lastSmallerPull
+            return t and t[key]
+        end
+
+        before_each(function()
+            GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
+            GBL:GetSyncStateForTests().lastSmallerPull = { OfficerB = MockWoW.serverTime }
+            GBL:RequestSync("OfficerB", 0)
+        end)
+
+        it("is lifted by a receive that left new records", function()
+            GBL:HandleSyncData("OfficerB", chunkWith(NEW_ID))
+
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            assert.equals(1, #guildData.transactions)
+            assert.is_nil(stampOf("OfficerB"),
+                "a pull that brought new records should leave the next one free")
+        end)
+
+        it("stays after a receive that stored nothing", function()
+            table.insert(guildData.transactions, chunkWith(NEW_ID).transactions[1])
+            guildData.seenTxHashes[NEW_ID] = 3600 * 475400
+
+            GBL:HandleSyncData("OfficerB", chunkWith(NEW_ID))
+
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            assert.equals(MockWoW.serverTime, stampOf("OfficerB"))
+        end)
+
+        it("stays when the cleanup took back what the receive stored", function()
+            local orig = GBL.CleanupWithEventCounts
+            GBL.CleanupWithEventCounts = function() return 1 end
+            local ok, err = pcall(function()
+                GBL:HandleSyncData("OfficerB", chunkWith(NEW_ID))
+            end)
+            GBL.CleanupWithEventCounts = orig
+            if not ok then error(err, 0) end
+
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            assert.equals(MockWoW.serverTime, stampOf("OfficerB"))
+        end)
+
+        it("stays when the twin check took back what the receive stored", function()
+            local orig = GBL.DropForeignRealmTwins
+            GBL.DropForeignRealmTwins = function() return 1 end
+            local ok, err = pcall(function()
+                GBL:HandleSyncData("OfficerB", chunkWith(NEW_ID))
+            end)
+            GBL.DropForeignRealmTwins = orig
+            if not ok then error(err, 0) end
+
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            assert.equals(MockWoW.serverTime, stampOf("OfficerB"))
+        end)
+    end)
 end)

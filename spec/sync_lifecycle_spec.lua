@@ -500,6 +500,26 @@ describe("Sync session lifecycle", function()
             assert.is_false(status.receiving)
         end)
 
+        -- The smaller-peer pull stamps (#345) are session state like the nudge
+        -- throttle beside them, and both resets drop them the same way.
+        it("DisableSync clears the smaller-peer pull stamps", function()
+            GBL:GetSyncStateForTests().lastSmallerPull = { OfficerB = MockWoW.serverTime }
+
+            GBL:DisableSync()
+
+            assert.is_nil(next(GBL:GetSyncStateForTests().lastSmallerPull or {}),
+                "a disabled client should start the next session with no stamps")
+        end)
+
+        it("ResetSyncState clears the smaller-peer pull stamps", function()
+            GBL:GetSyncStateForTests().lastSmallerPull = { OfficerB = MockWoW.serverTime }
+
+            GBL:ResetSyncState()
+
+            assert.is_nil(next(GBL:GetSyncStateForTests().lastSmallerPull or {}),
+                "a reset should leave no stamps behind")
+        end)
+
         it("rejects messages from a different guild", function()
             GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
 

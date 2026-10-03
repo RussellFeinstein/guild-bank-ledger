@@ -1318,6 +1318,277 @@ describe("Sync HELLO", function()
     end)
 
     ---------------------------------------------------------------------------
+    -- Pull from a smaller peer (#345)
+    --
+    -- Holding more records says which side holds more, not that it holds
+    -- everything the other side does. The store with the most records in the
+    -- guild skipped every peer for four months, so a record only a smaller
+    -- store held never reached it. It now pulls from a smaller peer whose hash
+    -- differs, once per peer per GBL.SYNC_SMALLER_PEER_PULL_INTERVAL, and only
+    -- when the pull could go out now. A round where it could not is the round
+    -- it was before, nudge included.
+    ---------------------------------------------------------------------------
+
+    describe("pull from a smaller peer (#345)", function()
+        local function interval()
+            assert.is_number(GBL.SYNC_SMALLER_PEER_PULL_INTERVAL,
+                "the pull interval should be exported for specs to read")
+            return GBL.SYNC_SMALLER_PEER_PULL_INTERVAL
+        end
+
+        local function stamps()
+            local t = GBL:GetSyncStateForTests().lastSmallerPull
+            assert.is_table(t, "sync state should keep one pull stamp per peer")
+            return t
+        end
+
+        -- Read without asserting the table, for the rounds that must leave
+        -- the stamp alone: they hold before the fix as well as after it.
+        local function stampOf(key)
+            local t = GBL:GetSyncStateForTests().lastSmallerPull
+            return t and t[key]
+        end
+
+        local function hello(fields)
+            fields = fields or {}
+            return {
+                type = "HELLO",
+                version = GBL.version,
+                minSyncVersion = GBL.MIN_SYNC_VERSION,
+                protocolVersion = GBL.SYNC_PROTOCOL_VERSION,
+                guild = "Test Guild",
+                txCount = fields.txCount or 0,
+                dataHash = fields.dataHash,
+                lastScanTime = 1000,
+                isReply = fields.isReply,
+            }
+        end
+
+        -- Five records against the peer's one, and a hash that cannot match.
+        local function smaller() return hello{ txCount = 1, dataHash = 12345 } end
+
+        local function roundLine()
+            local found = {}
+            for _, e in ipairs(GBL:GetAuditTrail()) do
+                if e.message and e.message:find("HELLO round ", 1, true) then
+                    found[#found + 1] = e.message
+                end
+            end
+            assert.equals(1, #found, "expected exactly one round line, got " .. #found)
+            return found[1]
+        end
+
+        local function requestsTo(target)
+            return #Sync.messagesOfType(GBL, "SYNC_REQUEST", target)
+        end
+
+        local function logged(text)
+            for _, e in ipairs(GBL:GetAuditTrail()) do
+                if e.message and e.message:find(text, 1, true) then return true end
+            end
+            return false
+        end
+
+        -- A record no fixture here holds, valid enough to be stored.
+        local function newRecordChunk()
+            return {
+                chunk = 1, totalChunks = 1,
+                transactions = {
+                    {
+                        type = "deposit", player = "Varian-TestRealm", itemID = 77777,
+                        classID = 0, subclassID = 1, count = 1, tab = 1,
+                        timestamp = 3600 * 475400,
+                        id = "deposit|Varian-TestRealm|77777|1|1|475400:0", _occurrence = 0,
+                    },
+                },
+                moneyTransactions = {},
+            }
+        end
+
+        before_each(function()
+            GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
+            for i = 1, 5 do
+                local ts = (1000 + i) * 3600
+                table.insert(guildData.transactions, {
+                    type = "deposit", player = "P" .. i, tab = 1, itemID = 100 + i,
+                    classID = 0, subclassID = 0, count = 1,
+                    timestamp = ts, id = "smaller" .. i .. ":277:0",
+                    _occurrence = 0, scanTime = ts, scannedBy = "OfficerA",
+                })
+            end
+            GBL:ClearLog("sync")
+            MockAce.sentCommMessages = {}
+        end)
+
+        it("pulls from a smaller peer whose hash differs", function()
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(1, requestsTo("OfficerB"),
+                "the store holding more should still ask a smaller peer whose hash differs")
+            assert.is_true(GBL:GetSyncStatus().receiving)
+            local line = roundLine()
+            assert.is_truthy(line:find("verdict=requested", 1, true), line)
+            assert.is_truthy(line:find("trigger=smaller-peer", 1, true), line)
+            assert.equals(MockWoW.serverTime, stamps()["OfficerB"])
+        end)
+
+        it("pulls again once a whole interval has passed", function()
+            stamps()["OfficerB"] = MockWoW.serverTime - interval()
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(1, requestsTo("OfficerB"))
+            assert.equals(MockWoW.serverTime, stamps()["OfficerB"])
+        end)
+
+        it("skips inside the interval, as before", function()
+            local stamp = MockWoW.serverTime - interval() + 1
+            stamps()["OfficerB"] = stamp
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-skip", 1, true))
+            assert.equals(stamp, stamps()["OfficerB"], "a skipped round must not move the stamp")
+        end)
+
+        -- The rounds where a pull could not go out right now. Each is the round
+        -- it was before this issue, and none spends the interval.
+        it("leaves the round as before while receiving from another peer", function()
+            GBL:RequestSync("OfficerC", 0)
+            GBL:ClearLog("sync")
+            MockAce.sentCommMessages = {}
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-skip", 1, true))
+            assert.is_nil(stampOf("OfficerB"))
+        end)
+
+        it("leaves the round as before with autoSync off", function()
+            GBL.db.profile.sync.autoSync = false
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-skip", 1, true))
+            assert.is_nil(stampOf("OfficerB"))
+        end)
+
+        it("leaves a peer on its busy cooldown alone, as before", function()
+            GBL:HandleBusy("OfficerB", {})
+            GBL:ClearLog("sync")
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-skip", 1, true))
+            assert.is_nil(stampOf("OfficerB"))
+        end)
+
+        it("leaves the round as before in combat", function()
+            local origICL = _G.InCombatLockdown
+            _G.InCombatLockdown = function() return true end
+            local ok, err = pcall(function()
+                GBL:HandleHello("OfficerB", smaller())
+            end)
+            _G.InCombatLockdown = origICL
+            if not ok then error(err, 0) end
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-skip", 1, true))
+            assert.is_nil(stampOf("OfficerB"))
+        end)
+
+        it("leaves the round as before in the combat cooldown", function()
+            GBL:RequestSync("OfficerC", 0)
+            GBL:OnCombatStart()
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            GBL:ClearLog("sync")
+            MockAce.sentCommMessages = {}
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-skip", 1, true))
+            assert.is_nil(stampOf("OfficerB"))
+        end)
+
+        it("leaves the round as before in the zone cooldown", function()
+            GBL:RequestSync("OfficerC", 0)
+            GBL:OnLoadingScreenStart()
+            GBL:FinishReceiving("OfficerC")
+            GBL:ClearLog("sync")
+            MockAce.sentCommMessages = {}
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-skip", 1, true))
+            assert.is_nil(stampOf("OfficerB"))
+        end)
+
+        -- When we pull, the smaller peer gets no nudge, and needs none: its own
+        -- check after serving us finds us holding more and asks.
+        it("pulls instead of nudging when the reply gate held the reply", function()
+            GBL:GetSyncStateForTests().lastHelloReplyHash["OfficerB"] =
+                GBL:GetDataHash(guildData)
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(1, requestsTo("OfficerB"))
+            local line = roundLine()
+            assert.is_truthy(line:find("reply=hash-suppressed", 1, true), line)
+            assert.is_truthy(line:find("verdict=requested", 1, true), line)
+            assert.is_false(logged("Nudged behind peer"), "a pull is not also a nudge")
+            assert.equals(0, #Sync.messagesOfType(GBL, "HELLO", "OfficerB"))
+            assert.is_nil(GBL:GetSyncStateForTests().lastSupersetNudge["OfficerB"],
+                "the nudge throttle stays free for the next round that needs it")
+        end)
+
+        -- The nudge's rule: a peer we could not reach is not worth trying again
+        -- every heartbeat. The next round inside the interval is the old round.
+        it("stamps the pull even when the request cannot reach the peer", function()
+            local orig = GBL.IsGuildMemberOnline
+            GBL.IsGuildMemberOnline = function() return false end
+            local ok, err = pcall(function()
+                GBL:HandleHello("OfficerB", smaller())
+            end)
+            GBL.IsGuildMemberOnline = orig
+            if not ok then error(err, 0) end
+
+            assert.equals(MockWoW.serverTime, stamps()["OfficerB"])
+            assert.is_false(GBL:GetSyncStatus().receiving)
+
+            GBL:ClearLog("sync")
+            MockAce.sentCommMessages = {}
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(0, requestsTo("OfficerB"))
+            assert.is_truthy(roundLine():find("verdict=superset-nudge", 1, true))
+        end)
+
+        -- A peer's name can arrive qualified with our own realm. The stamp and
+        -- the clear after a paying receive both go through the canonical key,
+        -- or the clear misses the stamp it is meant to lift.
+        it("keys the stamp canonically and clears it after a receive that stored records", function()
+            local qualified = "OfficerB-" .. GBL:GetLocalRealm()
+
+            GBL:HandleHello(qualified, smaller())
+
+            assert.equals(MockWoW.serverTime, stamps()["OfficerB"])
+            assert.is_nil(stamps()[qualified])
+
+            GBL:HandleSyncData(qualified, newRecordChunk())
+
+            assert.is_false(GBL:GetSyncStatus().receiving)
+            assert.is_nil(stamps()["OfficerB"],
+                "a pull that brought new records should leave the next one free")
+        end)
+    end)
+
+    ---------------------------------------------------------------------------
     -- HandleHello while busy
     --
     -- These blocks used to pin a scored pending-peer queue. A HELLO we
