@@ -279,7 +279,9 @@ describe("Sync convergence", function()
                 protocolVersion = GBL.SYNC_PROTOCOL_VERSION,
                 guild = "Test Guild",
             })
-            GBL:FinishSending()
+            -- A session that ended early: the check skips and nudges after one,
+            -- and pulls only after a session that ran to the end (#345).
+            GBL:FinishSending("ack timeout")
 
             -- Fire the 0.5s bidirectional check timer
             for i = #MockWoW.pendingTimers, 1, -1 do
@@ -321,7 +323,9 @@ describe("Sync convergence", function()
                 protocolVersion = GBL.SYNC_PROTOCOL_VERSION,
                 guild = "Test Guild",
             })
-            GBL:FinishSending()
+            -- A session that ended early: the check skips and nudges after one,
+            -- and pulls only after a session that ran to the end (#345).
+            GBL:FinishSending("ack timeout")
             MockAce.sentCommMessages = {}
 
             -- Fire the 0.5s bidirectional check timer.
@@ -378,7 +382,9 @@ describe("Sync convergence", function()
                 guild = "Test Guild",
             })
             MockWoW.pendingTimers = {}
-            GBL:FinishSending()
+            -- A session that ended early: the check skips and nudges after one,
+            -- and pulls only after a session that ran to the end (#345).
+            GBL:FinishSending("ack timeout")
             for i = #MockWoW.pendingTimers, 1, -1 do
                 local t = MockWoW.pendingTimers[i]
                 if t.delay == 0.5 and not t.cancelled then t.callback() break end
@@ -392,7 +398,7 @@ describe("Sync convergence", function()
                 guild = "Test Guild",
             })
             MockWoW.pendingTimers = {}
-            GBL:FinishSending()
+            GBL:FinishSending("ack timeout")
             for i = #MockWoW.pendingTimers, 1, -1 do
                 local t = MockWoW.pendingTimers[i]
                 if t.delay == 0.5 and not t.cancelled then t.callback() break end
