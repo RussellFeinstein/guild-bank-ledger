@@ -178,6 +178,18 @@ function M.messagesOfType(GBL, kind, target)
     return out
 end
 
+--- Hold the pull from a smaller peer off for one interval (#345).
+-- A store holding more records than a peer now pulls from it once per
+-- interval. A spec about the skip or the nudge that such a round took before
+-- stamps the pull first, so it goes on testing what its name says.
+-- @param GBL table The addon object
+-- @param peer string The peer, as CanonicalPeerKey gives it
+function M.holdSmallerPull(GBL, peer)
+    local state = GBL:GetSyncStateForTests()
+    state.lastSmallerPull = state.lastSmallerPull or {}
+    state.lastSmallerPull[peer] = MockWoW.serverTime
+end
+
 --- Fire the latest uncancelled receive timeout timer (any delay).
 -- With NACK backoff, delays change (20→30→45), so we can't match on exact delay.
 -- Finds the last (newest) uncancelled ticker and fires it.

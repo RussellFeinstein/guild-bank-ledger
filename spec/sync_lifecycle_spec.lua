@@ -2405,6 +2405,7 @@ describe("Sync session lifecycle", function()
         end)
 
         it("HELLO reply is sent when hash changes", function()
+            Sync.holdSmallerPull(GBL, "PeerA")
             local replyCount = 0
             local origSendHelloReply = GBL.SendHelloReply
             GBL.SendHelloReply = function(self, target)

@@ -671,6 +671,7 @@ describe("Sync HELLO", function()
         end)
 
         it("skips request when hash differs but local has more (superset skip)", function()
+            Sync.holdSmallerPull(GBL, "OfficerB")
             GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
 
             -- Add 10 local transactions
@@ -711,6 +712,7 @@ describe("Sync HELLO", function()
         end)
 
         it("re-nudges a behind peer whose reply was hash-gate suppressed", function()
+            Sync.holdSmallerPull(GBL, "OfficerB")
             GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
             for i = 1, 10 do
                 table.insert(guildData.transactions, {
@@ -756,6 +758,7 @@ describe("Sync HELLO", function()
         end)
 
         it("throttles superset re-nudges to one per window per peer", function()
+            Sync.holdSmallerPull(GBL, "OfficerB")
             GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
             for i = 1, 10 do
                 table.insert(guildData.transactions, {
@@ -791,6 +794,7 @@ describe("Sync HELLO", function()
         end)
 
         it("does not nudge on first contact (reply already sent)", function()
+            Sync.holdSmallerPull(GBL, "OfficerB")
             GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
             for i = 1, 10 do
                 table.insert(guildData.transactions, {
@@ -1093,6 +1097,7 @@ describe("Sync HELLO", function()
         end)
 
         it("reports a superset skip", function()
+            Sync.holdSmallerPull(GBL, "OfficerB")
             seed(5)
             GBL:HandleHello("OfficerB", hello{ txCount = 1, dataHash = 12345 })
 
@@ -1106,6 +1111,7 @@ describe("Sync HELLO", function()
         -- ahead, our data has not moved, so the hash gate stopped telling this
         -- peer anything and they never ask. The verdict says the nudge fired.
         it("reports a superset nudge and the suppressed reply that caused it", function()
+            Sync.holdSmallerPull(GBL, "OfficerB")
             seed(5)
             GBL:HandleHello("OfficerB", hello{ txCount = 1, dataHash = 12345 })
             GBL:ClearLog("sync")
@@ -1123,6 +1129,7 @@ describe("Sync HELLO", function()
         -- cannot reach is what the throttle is for), but the round must not
         -- claim a nudge that never went out.
         it("does not claim a nudge when the whisper could not be sent", function()
+            Sync.holdSmallerPull(GBL, "OfficerB")
             seed(5)
             GBL:HandleHello("OfficerB", hello{ txCount = 1, dataHash = 12345 })
             GBL:ClearLog("sync")
@@ -1297,6 +1304,7 @@ describe("Sync HELLO", function()
         end)
 
         it("computes no bucket hashes of its own", function()
+            Sync.holdSmallerPull(GBL, "OfficerB")
             seed(3)
             GBL:ResetHashCache()
 

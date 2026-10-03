@@ -258,6 +258,7 @@ describe("Sync convergence", function()
         end)
 
         it("skips request when local has more than peer (superset skip)", function()
+            Sync.holdSmallerPull(GBL, "PeerA")
             -- Add several local transactions so local count > peer count
             for i = 1, 10 do
                 table.insert(guildData.transactions, {
@@ -289,14 +290,17 @@ describe("Sync convergence", function()
                 end
             end
 
-            -- Should NOT be requesting from PeerA: we already hold more than
-            -- they do, so pulling from them would cost a session and teach
-            -- us nothing. The nudge in the next test is what they get instead.
+            -- Should NOT be requesting from PeerA: we hold more than they do,
+            -- and the pull from a smaller peer is stamped for this interval.
+            -- Holding more does not mean they hold nothing we lack, which is
+            -- why that pull exists (#345). The nudge in the next test is what
+            -- they get inside the interval.
             assert.is_false(GBL:GetSyncStatus().receiving,
-                "should not request from a peer holding fewer records")
+                "should not request from a peer holding fewer records inside the pull interval")
         end)
 
         it("re-nudges the behind peer on a bidirectional superset skip", function()
+            Sync.holdSmallerPull(GBL, "PeerA")
             GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
             -- Local holds more records than the peer.
             for i = 1, 10 do
@@ -354,6 +358,7 @@ describe("Sync convergence", function()
         end)
 
         it("throttles the bidirectional superset nudge to one per window per peer", function()
+            Sync.holdSmallerPull(GBL, "PeerA")
             GBL:RegisterComm(GBL.SYNC_PREFIX, "OnSyncMessage")
             for i = 1, 10 do
                 table.insert(guildData.transactions, {
