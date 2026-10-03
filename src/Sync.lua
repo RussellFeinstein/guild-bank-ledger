@@ -1232,8 +1232,9 @@ end
 ------------------------------------------------------------------------
 
 --- Process an incoming HELLO from another guild member.
--- Updates peer list. If they have more data and autoSync is on,
--- initiates a sync request.
+-- Updates peer list. If their hash differs and autoSync is on, initiates a
+-- sync request: whenever they hold as many records or more, and once per
+-- interval when they hold fewer (#345).
 -- @param sender string Sender name
 -- @param data table Deserialized HELLO payload
 function GBL:HandleHello(sender, data)
