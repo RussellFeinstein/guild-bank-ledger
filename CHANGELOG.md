@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- An addon holding more records than a guildmate never asked that guildmate for anything, on the reasoning that it must already have everything they had. A record only the guildmate held, such as a bank transaction they saw while you were offline, never reached it. In the guild where this was found, the addon holding the most records had not received a single record by sync since May. When the two disagree, it now asks a guildmate with fewer records too, once every 30 minutes, and again at their next check-in if the last time brought something new. The sync log (`/gbl synclog`) shows these as `trigger=smaller-peer`.
+- An addon holding more records than a guildmate never asked that guildmate for anything, on the reasoning that it must already have everything they had. A record only the guildmate held, such as a bank transaction they saw while you were offline, never reached it. In the guild where this was found, the addon holding the most records had not received a single record by sync since May. When the two disagree, the addon holding the most records among the guildmates online now asks each guildmate with fewer, once every 30 minutes and again after each login or `/reload`, and asks again at their next check-in if the last time brought something new. Any addon also asks a guildmate with fewer records right after sending them everything it had for them, since whatever still differs then is theirs. The sync log (`/gbl synclog`) shows these as `trigger=smaller-peer` and `pulling from the smaller peer`.
 
 ## [0.43.2] - 2026-10-03
 
