@@ -1575,6 +1575,22 @@ describe("Sync HELLO", function()
             assert.equals(1, requestsTo("OfficerB"))
         end)
 
+        -- Two stores that have converged at the top hold the same count. If a
+        -- tie counted as ahead, each would hold the other off and neither
+        -- would pull from anyone smaller.
+        it("does not count a peer holding as many records as ahead", function()
+            GBL:UpdatePeer("OfficerC", {
+                version = GBL.version, minSyncVersion = GBL.MIN_SYNC_VERSION,
+                txCount = #guildData.transactions, dataHash = 54321,
+            })
+            GBL:ClearLog("sync")
+
+            GBL:HandleHello("OfficerB", smaller())
+
+            assert.equals(1, requestsTo("OfficerB"),
+                "a tie at the top should leave both stores free to pull downward")
+        end)
+
         it("counts no peer that holds more on a version it cannot sync with", function()
             GBL:UpdatePeer("OfficerC", {
                 version = "0.20.0", minSyncVersion = "0.20.0",
