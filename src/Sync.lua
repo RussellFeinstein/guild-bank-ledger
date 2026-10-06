@@ -129,6 +129,11 @@ local LAYOUT_REQUEST_THROTTLE = 30  -- min seconds between bank-layout pull requ
 local WHISPER_TRACK_EXPIRE = 30
 local MAX_RECEIVE_DURATION = 1800  -- 30 minutes absolute maximum receive time
 
+-- How long a chunk may sit in ChatThrottleLib's queue before the send gives it
+-- up as stalled: the AceComm completion callback never ran, so the ACK ladder
+-- never started. Tagged `stallAbort` on the chunk it was waiting on (#298).
+local SEND_HARD_TIMEOUT = 120
+
 -- Expose constants for testing and UI
 GBL.SYNC_PROTOCOL_VERSION = PROTOCOL_VERSION
 GBL.MIN_SYNC_VERSION = MIN_SYNC_VERSION
@@ -154,6 +159,7 @@ GBL.SYNC_COMBAT_COOLDOWN = COMBAT_COOLDOWN
 GBL.SYNC_ZONE_COOLDOWN = ZONE_COOLDOWN
 GBL.SYNC_INTER_CHUNK_GAP_FLOOR = INTER_CHUNK_GAP_FLOOR
 GBL.SYNC_CTL_BACKOFF_DELAY = CTL_BACKOFF_DELAY
+GBL.SYNC_SEND_HARD_TIMEOUT = SEND_HARD_TIMEOUT
 
 ------------------------------------------------------------------------
 -- Version compatibility (v0.37.0)
@@ -484,6 +490,10 @@ local syncState = {
     sendTarget = nil,
     sendChunks = {},
     sendChunkIndex = 0,
+    -- The chunk owed must go out again: set by the ACK ladder's retry, by a
+    -- NACK for it, and by a loading screen that tagged it; cleared when it is
+    -- issued (#296).
+    sendResendOwed = false,
     sendTimer = nil,
     sendHardTimer = nil,
     sendRetryCount = 0,
@@ -568,7 +578,7 @@ local syncState = {
     lastSendIssuedAt = 0,         -- GetTime() when the previous SendNextChunk issued a send
     sendChunkTransmittedAt = 0,   -- GetTime() when the AceComm callback fired sent==totalBytes
     nacksForCurrentChunk = 0,     -- NACKs received while retrying the current chunk
-    chunkOutcomes = {},           -- [chunk] = { attempts, retryReasons, outcome, wireToAck, bytes, ratio, nackedPast }
+    chunkOutcomes = {},           -- [chunk] = { attempts, retryReasons, outcome, wireToAck, bytes, ratio }
 }
 
 --- Check if sync is paused due to zone change or combat.
@@ -2076,6 +2086,7 @@ function GBL:_AbortSyncPrep(reason)
     syncState.sendTarget = nil
     syncState.sendChunks = {}
     syncState.sendChunkIndex = 0
+    syncState.sendResendOwed = false
     syncState.sendRetryCount = 0
     syncState.sendStartTime = 0
     syncState.sendTotalRecords = 0
@@ -2608,6 +2619,7 @@ prepStages[7] = function(self, prep, _budget)
 
     syncState.sendChunks = chunks
     syncState.sendChunkIndex = 0
+    syncState.sendResendOwed = false
     syncState.sendStartTime = GetServerTime()
     syncState.sendTotalRecords = #txToSend + #moneyToSend
     syncState.sendRemainingBuckets = deferredBuckets
@@ -2792,6 +2804,7 @@ function GBL:HandleSyncRequest(sender, data)
     -- #syncState.sendChunks, which throws on nil.
     syncState.sendChunks = {}
     syncState.sendChunkIndex = 0
+    syncState.sendResendOwed = false
     syncState.sendStartTime = GetServerTime()
     syncState.sendTotalRecords = 0
     syncState.sendRemainingBuckets = 0
@@ -3228,18 +3241,19 @@ end
 -- Only a pending chunk is tagged. HandleAck's "ok" is final, so no abort can
 -- count a delivered chunk as lost, and a chunk a loading screen tagged turns
 -- pending again when SendNextChunk puts it back on the wire. The chunk is the
--- caller's `idx`, or else the send index. Read at the index, an abort that
--- lands while the index sits below the chunk still owed tags nothing (#296);
--- the verdict clause still says how the session ended. `chunkOutcomes` is
--- always a table, since every writer assigns one, and with no send live it
--- is empty and the index 0, so a call is a no-op.
+-- caller's `idx`, or else the chunk owed, which is the send index (#296).
+-- `chunkOutcomes` is always a table, since every writer assigns one, and with
+-- no send live it is empty and the index 0, so a call is a no-op.
 -- @param outcome string One of the abort outcomes FinishSending counts
--- @param idx number|nil The chunk to tag; the send index when nil
+-- @param idx number|nil The chunk to tag; the chunk owed when nil
+-- @return boolean true when a pending chunk took the tag
 function GBL:_TagInFlightChunk(outcome, idx)
     local entry = syncState.chunkOutcomes[idx or syncState.sendChunkIndex]
     if entry and entry.outcome == "pending" then
         entry.outcome = outcome
+        return true
     end
+    return false
 end
 
 --- Send the next chunk in the queue. Aborts if no more chunks remain.
@@ -3367,28 +3381,37 @@ function GBL:SendNextChunk()
         end
     end
 
-    -- A loading screen tagged the chunk at the index zoneAbort and cancelled
-    -- its ACK timer, and nothing arms another while sync is paused (#284), so
-    -- the ladder will not resend it. It goes out again before the send moves
-    -- on, unless its ACK settled it during the pause or a NACK has since asked
-    -- past it (#295). Decided here rather than by stepping the index back at
-    -- the resume: this call can defer, and a stepped-back index would read a
-    -- genuine ACK for the chunk as stale.
-    local paused = syncState.chunkOutcomes[syncState.sendChunkIndex]
-    local resend = paused ~= nil and paused.outcome == "zoneAbort"
-        and not paused.nackedPast
-    if not resend then
-        syncState.sendChunkIndex = syncState.sendChunkIndex + 1
+    -- The send holds one number, the chunk it owes: issued and not yet
+    -- confirmed (#296). It moves on past a chunk marked ok, puts the owed
+    -- chunk out again when something asked for it (the ACK ladder, a NACK for
+    -- it, or a loading screen that tagged it zoneAbort and cancelled its
+    -- timer, #295), and otherwise issues nothing: a call with the owed chunk
+    -- still on the wire is a second send chain (a stale deferred timer, the
+    -- overlap overlapTotal counts), and its ACK or its own ladder moves the
+    -- send, not this call (#306). Decided here rather than by stepping the
+    -- index back anywhere: this call can defer, and a stepped-back index read
+    -- a genuine ACK for the chunk as stale.
+    local owed = syncState.sendChunkIndex
+    local entry = syncState.chunkOutcomes[owed]
+    local settled = entry == nil or entry.outcome == "ok"
+    local idx
+    if settled then
+        idx = owed + 1
+    elseif syncState.sendResendOwed then
+        idx = owed
+    else
+        self:SyncDebug("SendNextChunk: chunk %d still owed, nothing to issue", owed)
+        return
     end
-    local idx = syncState.sendChunkIndex
     local chunk = syncState.sendChunks[idx]
 
     if not chunk then
-        syncState.sendChunkIndex = syncState.sendChunkIndex - 1
         self:FinishSending()
         return
     end
-    if resend then
+    syncState.sendChunkIndex = idx
+    syncState.sendResendOwed = false
+    if idx == owed and entry.outcome == "zoneAbort" then
         self:SyncInfo("Resending chunk %d to %s after the loading screen",
             idx, tostring(syncState.sendTarget))
         -- The anchor is left alone. The loading screen zeroed it, so a stamp
@@ -3417,8 +3440,6 @@ function GBL:SendNextChunk()
         syncState.chunkOutcomes[idx].outcome = "pending"
     end
     syncState.chunkOutcomes[idx].attempts = syncState.chunkOutcomes[idx].attempts + 1
-    -- A NACK's mark covers one pass of the chunk (#295).
-    syncState.chunkOutcomes[idx].nackedPast = nil
 
     -- Attached at serialize time rather than baked into the chunk so a NACK
     -- or timeout retransmit of the final chunk still carries it. Only on the
@@ -3489,15 +3510,18 @@ function GBL:SendNextChunk()
             .. "), may be silently dropped by AceComm WHISPER")
     end
 
-    -- Hard timeout safety net — fires if AceComm callback never completes.
+    -- Hard timeout safety net: fires if the AceComm callback never completes,
+    -- so the ACK ladder never started. Tags its own chunk stalled (#298).
     -- Use C_Timer.NewTicker(n, cb, 1) for a cancellable one-shot timer;
     -- C_Timer.After returns nil in WoW so it can't be cancelled or tracked.
     if syncState.sendHardTimer then
         syncState.sendHardTimer:Cancel()
     end
-    syncState.sendHardTimer = C_Timer.NewTicker(120, function()
+    syncState.sendHardTimer = C_Timer.NewTicker(SEND_HARD_TIMEOUT, function()
         if syncState.sending then
-            self:SyncError("Send hard timeout (120s), AceComm never finished, aborting")
+            self:_TagInFlightChunk("stallAbort", idx)
+            self:SyncError("Send hard timeout (" .. SEND_HARD_TIMEOUT
+                .. "s), AceComm never finished, aborting")
             self:FinishSending("send stalled")
         end
     end, 1)
@@ -3528,26 +3552,48 @@ function GBL:SendNextChunk()
                     idx, tostring(issuedTo), GetTime() - issuedAt)
                 return
             end
-            -- v0.28.4: record wire-completion time — anchor for wire-to-ACK latency
-            syncState.sendChunkTransmittedAt = GetTime()
-            -- No ACK timer while sync is paused (#284). The pause cancelled
-            -- this chunk's timer and the resume resends it unless its ACK
-            -- lands first (#295), so a timer armed now could only book a
-            -- retry for the pause, or fire while the resume waits on
-            -- ChatThrottleLib and step the index below this chunk. The anchor
-            -- above is still stamped: the ACK can arrive inside the pause.
-            local syncPaused = isSyncPaused()
+            -- The ACK timer is armed only for the chunk owed, while it is
+            -- pending and nothing has asked for it again (#296). Anything else
+            -- is an attempt whose answer belongs elsewhere: a chunk the send
+            -- has moved past, one already acknowledged, one a loading screen
+            -- tagged (#284: the pause cancelled its timer and the resume
+            -- resends it, so a timer now could only book a retry for the
+            -- pause or fire while the resume waits on ChatThrottleLib), or one
+            -- the receiver has already NACKed, whose resend's own completion
+            -- arms the ladder. The wire anchor is stamped for the owed chunk
+            -- only, because an ACK can arrive inside a pause and a passed
+            -- chunk's late completion is not the owed chunk's transmission.
+            local owedNow = syncState.sendChunkIndex
+            local attempt = syncState.chunkOutcomes[idx]
+            local arm = idx == owedNow and attempt ~= nil
+                and attempt.outcome == "pending" and not syncState.sendResendOwed
+            if idx == owedNow then
+                -- v0.28.4: wire-completion time, the anchor for wire-to-ACK latency
+                syncState.sendChunkTransmittedAt = GetTime()
+            end
+            local why
+            if not arm then
+                if idx ~= owedNow then
+                    why = "send on chunk " .. owedNow
+                elseif attempt and attempt.outcome == "ok" then
+                    why = "acked"
+                elseif isSyncPaused() then
+                    why = "paused"
+                else
+                    why = "resend owed"
+                end
+            end
             -- Diagnostic: log transmit completion timing. From this attempt's
             -- own issue: a resend queued behind it rewrites sendChunkSentAt.
             local queueDuration = string.format("%.2f", GetTime() - issuedAt)
             local postAvail = _G.ChatThrottleLib and _G.ChatThrottleLib.avail
                 and string.format("%.0f", _G.ChatThrottleLib.avail) or "?"
-            local pausedStr = syncPaused and ", paused, no ACK timer" or ""
+            local whyStr = why and (", " .. why .. ", no ACK timer") or ""
             self:AddAuditEntry("Chunk " .. idx .. " transmitted ("
                 .. queueDuration .. "s queue-to-wire, CTL.avail=" .. postAvail
-                .. pausedStr .. ")")
-            if syncPaused then return end
-            -- Message fully transmitted — now start ACK timer
+                .. whyStr .. ")")
+            if not arm then return end
+            -- Message fully transmitted: now start the ACK timer
             if syncState.sendTimer then
                 syncState.sendTimer:Cancel()
             end
@@ -3555,8 +3601,11 @@ function GBL:SendNextChunk()
                 if not syncState.sending then return end
                 if syncState.sendRetryCount < MAX_RETRIES then
                     syncState.sendRetryCount = syncState.sendRetryCount + 1
-                    syncState.sendChunkIndex = syncState.sendChunkIndex - 1
-                    local retryChunk = syncState.sendChunkIndex + 1
+                    -- The chunk owed goes out again and the index does not
+                    -- move (#296). Every write that could leave this timer
+                    -- armed for another chunk cancels it first, so `idx` is
+                    -- the chunk owed here.
+                    syncState.sendResendOwed = true
                     -- v0.28.4: enriched diagnostic context (H1/H2/H3 discriminators)
                     local fragments = math.ceil((syncState.lastChunkBytes or 0) / 255)
                     local wireAnchor = syncState.sendChunkTransmittedAt or 0
@@ -3565,7 +3614,7 @@ function GBL:SendNextChunk()
                     local liveness = self:IsGuildMemberOnline(syncState.sendTarget)
                     local livenessStr = (liveness == true) and "online"
                         or (liveness == false) and "offline" or "unknown"
-                    self:SyncWarn("ACK timeout, retrying chunk " .. retryChunk
+                    self:SyncWarn("ACK timeout, retrying chunk " .. idx
                         .. " (attempt " .. (syncState.sendRetryCount + 1) .. "/"
                         .. (MAX_RETRIES + 1) .. ")"
                         .. ", fragments~=" .. fragments
@@ -3573,15 +3622,13 @@ function GBL:SendNextChunk()
                         .. ", nacksThisChunk=" .. (syncState.nacksForCurrentChunk or 0)
                         .. ", target=" .. livenessStr)
                     -- v0.28.7: tag retry cause for FinishSending histogram
-                    if syncState.chunkOutcomes and syncState.chunkOutcomes[retryChunk] then
-                        table.insert(syncState.chunkOutcomes[retryChunk].retryReasons, "ackTimeout")
+                    if syncState.chunkOutcomes and syncState.chunkOutcomes[idx] then
+                        table.insert(syncState.chunkOutcomes[idx].retryReasons, "ackTimeout")
                     end
                     self:SendNextChunk()
                 else
                     -- v0.28.4: record abort outcome on this timer's own chunk,
-                    -- the one that ran out of attempts. A NACK can move the
-                    -- send index below it while its last attempt is still
-                    -- queued (#281).
+                    -- the one that ran out of attempts (#281).
                     self:_TagInFlightChunk("aborted", idx)
                     self:SyncError("ACK timeout from "
                         .. (syncState.sendTarget or "unknown")
@@ -3603,18 +3650,20 @@ end
 --- Clean up sending state after sync completes or aborts.
 --
 -- `abortCause` names how the session ended, for the one question the per-chunk
--- histogram cannot answer (#202). `sendChunkIndex` advances at ISSUE time and
--- `HandleAck` marks the acked chunk "ok" without advancing it, so between an
--- ACK and the next issue (at least `INTER_CHUNK_GAP_FLOOR`, against a measured
--- 0.2 to 0.5s wire-to-ACK) the indexed chunk is already settled and no chunk is
--- on the wire at all. Abort paths tag through `_TagInFlightChunk`, which tags
--- only a pending chunk, so in that window they tag nothing, which is honest
--- about the wire and says nothing about the session. (The 120s send-stall
--- teardown tags nothing at all: #298.) Reading
--- the histogram as the session's verdict is what made a BUSY-killed send
--- indistinguishable from a clean one even after the block started being
--- written. The cause is therefore carried in, not inferred: the histogram stays
--- a count of chunks and the verdict clause is a statement about the session.
+-- histogram cannot answer (#202). `sendChunkIndex` is the chunk owed: it moves
+-- at ISSUE time and `HandleAck` marks the acked chunk "ok" without moving it,
+-- so between an ACK and the next issue (at least `INTER_CHUNK_GAP_FLOOR`,
+-- against a measured 0.2 to 0.5s wire-to-ACK) the indexed chunk is already
+-- settled and no chunk is on the wire at all. Abort paths tag through
+-- `_TagInFlightChunk`, which tags only a pending chunk, so in that window they
+-- tag nothing, which is honest about the wire and says nothing about the
+-- session. Reading the histogram as the session's verdict is what made a
+-- BUSY-killed send indistinguishable from a clean one even after the block
+-- started being written. The cause is therefore carried in, not inferred: the
+-- histogram stays a count of chunks and the verdict clause is a statement
+-- about the session. The line also counts the chunks left pending, which no
+-- path leaves behind once the send holds one owed chunk (#298): a non-zero
+-- figure there is a defect, not a reading.
 -- @param abortCause string|nil Why the send ended early; nil means it completed
 function GBL:FinishSending(abortCause)
     local target = syncState.sendTarget or "?"
@@ -3671,9 +3720,10 @@ function GBL:FinishSending(abortCause)
     local on1, on2, on3plus = 0, 0, 0
     local outcomes = { ok = 0, aborted = 0, combatAbort = 0,
                        zoneAbort = 0, busyAbort = 0, sendFailed = 0,
-                       disabledAbort = 0 }
+                       disabledAbort = 0, stallAbort = 0 }
     local causes = { ackTimeout = 0, nack = 0 }
     local chunksSeen, totalAttempts, wireLossRetries = 0, 0, 0
+    local unresolved = 0
     local sumFrags = 0
     local ratios = {}
     local wireToAcks = {}
@@ -3692,6 +3742,9 @@ function GBL:FinishSending(abortCause)
 
         if outcomes[o.outcome] ~= nil then
             outcomes[o.outcome] = outcomes[o.outcome] + 1
+        end
+        if o.outcome == "pending" then
+            unresolved = unresolved + 1
         end
 
         for _, reason in ipairs(o.retryReasons or {}) do
@@ -3752,7 +3805,8 @@ function GBL:FinishSending(abortCause)
         .. "aborted: " .. outcomes.aborted .. " ackTimeout + "
         .. outcomes.combatAbort .. " combat + " .. outcomes.zoneAbort .. " zone + "
         .. outcomes.busyAbort .. " busy + " .. outcomes.sendFailed .. " offline + "
-        .. outcomes.disabledAbort .. " disabled"
+        .. outcomes.disabledAbort .. " disabled + " .. outcomes.stallAbort .. " stalled + "
+        .. unresolved .. " unresolved"
         .. verdict)
     self:AddAuditEntry("Retry causes for " .. target .. ": "
         .. "ackTimeout=" .. causes.ackTimeout .. ", nack=" .. causes.nack
@@ -3777,6 +3831,7 @@ function GBL:FinishSending(abortCause)
     syncState.sendTarget = nil
     syncState.sendChunks = {}
     syncState.sendChunkIndex = 0
+    syncState.sendResendOwed = false
     syncState.sendRetryCount = 0
     syncState.sendStartTime = 0
     syncState.sendTotalRecords = 0
@@ -4222,6 +4277,15 @@ function GBL:HandleAck(sender, data)
     if ackedChunk ~= syncState.sendChunkIndex then
         self:AddAuditEntry("Discarded stale ACK for chunk " .. ackedChunk
             .. " (expected " .. syncState.sendChunkIndex .. ")")
+        return
+    end
+    -- A second ACK for the chunk owed, before the next issue moved the index:
+    -- a receiver answers every copy it is sent. Accepting it scheduled a
+    -- second send chain (#306).
+    local acked = syncState.chunkOutcomes and syncState.chunkOutcomes[ackedChunk]
+    if acked and acked.outcome == "ok" then
+        self:AddAuditEntry("Duplicate ACK from " .. sender .. " for chunk "
+            .. ackedChunk .. " - ignored")
         return
     end
 
@@ -4839,6 +4903,7 @@ function GBL:ResetSyncState()
     syncState.sendTarget = nil
     syncState.sendChunks = {}
     syncState.sendChunkIndex = 0
+    syncState.sendResendOwed = false
     -- Cancelled rather than nilled, which is the same defect the receive timer
     -- had three lines down: nilling our handle leaves a live ticker running
     -- with nothing able to stop it.
@@ -5036,9 +5101,13 @@ function GBL:SendNack(target, chunkIndex)
         .. "/" .. MAX_NACK_RETRIES .. ")")
 end
 
---- Handle an incoming NACK — re-transmit the requested chunk.
+--- Handle an incoming NACK: re-transmit the chunk owed, or move past it.
 -- A NACK for a send we are not making is answered with BUSY (#320), whoever
--- it comes from (#334). One past any chunk we sent is ignored (#290).
+-- it comes from (#334). Of the rest, exactly two values are acted on (#296):
+-- the chunk owed, which goes out again, and the one after it, which confirms
+-- the owed chunk the way an ACK would. Anything else is logged and ignored,
+-- including one past any chunk we sent (#290) and one for a chunk the
+-- receiver has already confirmed.
 -- @param sender string Sender name
 -- @param data table Deserialized NACK payload
 function GBL:HandleNack(sender, data)
@@ -5058,22 +5127,32 @@ function GBL:HandleNack(sender, data)
     end
 
     local requestedChunk = data and data.chunk
-    if not requestedChunk or requestedChunk < 1
+    local owed = syncState.sendChunkIndex
+    if type(requestedChunk) ~= "number" or requestedChunk < 1
         or requestedChunk > #syncState.sendChunks then
+        self:SyncInfo("NACK from %s for chunk %s, outside chunks 1 to %d - ignored",
+            tostring(sender), tostring(requestedChunk), #syncState.sendChunks)
         return
     end
 
-    -- A NACK for chunk K says the receiver holds chunk K-1, so one whose K-1
-    -- was never sent cannot be true. A receiver before #290 named the chunk
-    -- by a count that a copy put ahead, and following it jumped the send
-    -- past chunks it never sent. Ignored, so the ACK ladder carries on with
-    -- the chunk in flight, and read from the outcome table rather than
-    -- sendChunkIndex, which the ladder's step-back and a second send chain
-    -- both move (#296, #306). A NACK below the chunk owed is #296's.
-    if requestedChunk > 1
-        and not syncState.chunkOutcomes[requestedChunk - 1] then
-        self:SyncInfo("NACK from %s for chunk %d, but chunk %d was never sent - ignored",
-            tostring(sender), requestedChunk, requestedChunk - 1)
+    local entry = syncState.chunkOutcomes[owed]
+    local owedOpen = entry ~= nil and entry.outcome ~= "ok"
+    local moveOn = requestedChunk == owed + 1
+    local resend = requestedChunk == owed and owedOpen
+    if not moveOn and not resend then
+        if requestedChunk > owed + 1 then
+            -- A NACK for chunk K says the receiver holds chunk K-1, so one
+            -- whose K-1 was never sent cannot be true. A receiver before #290
+            -- named the chunk by a count that a copy put ahead, and following
+            -- it jumped the send past chunks it never sent.
+            self:SyncInfo("NACK from %s for chunk %d, but chunk %d was never sent - ignored",
+                tostring(sender), requestedChunk, requestedChunk - 1)
+        else
+            -- Every chunk below the one owed, and the owed chunk once its ACK
+            -- has landed, is one the receiver confirmed: the NACK is stale.
+            self:SyncInfo("NACK from %s for chunk %d, but chunk %d was already acknowledged"
+                .. " - ignored", tostring(sender), requestedChunk, requestedChunk)
+        end
         return
     end
 
@@ -5095,25 +5174,20 @@ function GBL:HandleNack(sender, data)
     self:AddAuditEntry("NACK from " .. sender .. " for chunk " .. requestedChunk
         .. " - re-transmitting" .. ctlState)
 
-    -- v0.28.7: tag retry cause on the chunk we're re-requesting
-    if syncState.chunkOutcomes and syncState.chunkOutcomes[requestedChunk] then
-        table.insert(syncState.chunkOutcomes[requestedChunk].retryReasons, "nack")
+    if moveOn then
+        -- The receiver holds the chunk owed: an ACK by another name, with no
+        -- wire-to-ACK sample. The retries that chunk ran up are spent and do
+        -- not pass to the next (#295).
+        if owedOpen then
+            entry.outcome = "ok"
+            syncState.sendRetryCount = 0
+        end
+    else
+        -- v0.28.7: tag retry cause on the chunk going out again
+        table.insert(entry.retryReasons, "nack")
+        syncState.sendResendOwed = true
     end
-    -- A NACK past the chunk in flight says the receiver has that chunk, so
-    -- the retries it ran up are spent and do not pass to the next (#295).
-    local current = syncState.chunkOutcomes[syncState.sendChunkIndex]
-    if requestedChunk > syncState.sendChunkIndex and current
-        and current.outcome ~= "ok" then
-        syncState.sendRetryCount = 0
-    end
-    -- Rewind to the requested chunk and re-send after a brief delay
-    syncState.sendChunkIndex = requestedChunk - 1
-    -- The receiver has asked past the chunk below the one it wants, so a
-    -- loading screen's tag on that chunk no longer means resend it (#295).
-    local below = syncState.chunkOutcomes[requestedChunk - 1]
-    if below then
-        below.nackedPast = true
-    end
+    -- Re-send, or move on, after a brief delay
     C_Timer.After(0.5, function()
         self:SendNextChunk()
     end)
@@ -5347,11 +5421,13 @@ function GBL:OnLoadingScreenStart()
     end
 
     -- Tag the in-flight chunk: its ACK timer is cancelled below, so its fate
-    -- is unknown. The tag is control state as well as a histogram word: it is
-    -- what makes SendNextChunk put the chunk back on the wire after the
-    -- cooldown, unless its ACK lands first or a NACK asks past it (#295). It
-    -- stays a zone abort only when the chunk is never resent.
-    self:_TagInFlightChunk("zoneAbort")
+    -- is unknown. The tag is a histogram word, and the resend request beside
+    -- it is what makes SendNextChunk put the chunk back on the wire after the
+    -- cooldown, unless its ACK lands first or a NACK asks past it (#295,
+    -- #296). It stays a zone abort only when the chunk is never resent.
+    if self:_TagInFlightChunk("zoneAbort") then
+        syncState.sendResendOwed = true
+    end
 
     -- Cancel pending cooldown from a prior zone change (double zone change)
     if syncState.zoneCooldownTimer then

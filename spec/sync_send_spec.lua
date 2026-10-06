@@ -3962,23 +3962,33 @@ describe("Sync send path", function()
 
             assert.is_true(GBL:IsSyncing())
 
-            -- Now mark peer as offline and trigger next chunk
+            -- Now mark peer as offline. The next attempt is the ACK ladder's
+            -- retry of the chunk in flight, which the whisper gate refuses.
+            -- (A bare SendNextChunk used to stand in for it, and passed only
+            -- because it ran off the end of this one-chunk send and reported
+            -- it complete, which is the false completion #306 describes; the
+            -- offline check was never reached. Since #296 a stray call issues
+            -- nothing.)
             MockWoW.guildRoster = {
                 { name = "OnlinePeer-TestRealm", isOnline = false },
             }
             MockAce.sentCommMessages = {}
 
-            -- Advance past the inter-chunk gap floor so SendNextChunk proceeds
+            -- Advance past the inter-chunk gap floor so the retry proceeds
             -- to the offline check instead of deferring.
             MockWoW.serverTime = MockWoW.serverTime + 2
 
-            -- Fire the ACK-triggered timer to attempt next chunk
-            -- Since the first chunk was sent while online, we need to simulate
-            -- the send completing and then the next attempt
-            GBL:SendNextChunk()
+            Sync.fireAckTimeout(GBL.SYNC_ACK_TIMEOUT)
 
-            -- Should have aborted — sending state cleared
+            -- Aborted: the sending state is cleared and the block says why.
             assert.is_false(GBL:IsSyncing())
+            local ended
+            for _, entry in ipairs(GBL:GetAuditTrail()) do
+                if entry.message:find("session ended by peer offline at chunk 1/1", 1, true) then
+                    ended = entry.message
+                end
+            end
+            assert.is_not_nil(ended, "the outcomes line should name the offline ending")
         end)
 
         it("RequestSync aborts receive when target is offline", function()
