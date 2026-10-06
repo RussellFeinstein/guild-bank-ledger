@@ -1398,8 +1398,8 @@ describe("Sync send path", function()
         end)
 
         -- Our own send target's NACK for a chunk we never built is not this
-        -- branch's to answer: the range check ahead of #290's guard drops it
-        -- without a word.
+        -- branch's to answer: the range check ahead of the chunk-owed rule
+        -- drops it with one log line and no BUSY (#296).
         it("still ignores our send target's NACK for a chunk out of range", function()
             serve("OfficerB")
 
@@ -2801,11 +2801,12 @@ describe("Sync send path", function()
                 "got: " .. line)
         end)
 
-        -- A NACK moves the send index back and leaves the retry count alone,
-        -- and it can name a chunk the peer has already acked: a receiver
-        -- before #290 does that after joining a stream part-way, and #296
-        -- decides what to do with one. If the peer then goes quiet, the ladder
-        -- runs out on a chunk that was delivered.
+        -- A NACK can name a chunk the peer has already acked: a receiver
+        -- before #290 did that after joining a stream part-way. Since #296 a
+        -- NACK below the chunk owed names a chunk the receiver confirmed and
+        -- is ignored, so the ladder stays on the chunk in flight, and when
+        -- the peer goes quiet it is that chunk, not the delivered one, that
+        -- is counted lost.
         it("leaves an acked chunk alone when the ladder gives up on it", function()
             startSend(8)
             assert.is_true(#state().sendChunks >= 2, "fixture needs two chunks")
@@ -2817,31 +2818,31 @@ describe("Sync send path", function()
             assert.equals("ok", outcomes[1].outcome)
 
             GBL:HandleNack("OfficerB", { chunk = 1 })
-            MockWoW.serverTime = MockWoW.serverTime + 10
-            fireNextChunkDelay()
-            assert.equals(1, state().sendChunkIndex,
-                "the NACK should have rewound the send onto chunk 1")
+            assert.equals(2, state().sendChunkIndex,
+                "a NACK for a chunk the peer acknowledged must not move the send")
 
             exhaustLadder()
 
             assert.equals("ok", outcomes[1].outcome,
                 "a delivered chunk must not be counted as lost")
+            assert.equals("aborted", outcomes[2].outcome,
+                "the chunk in flight is the one the ladder ran out on")
             local line = outcomesLine()
             assert.is_not_nil(line, "no Sync outcomes line to read")
-            assert.is_not_nil(line:find("aborted: 0 ackTimeout", 1, true),
+            assert.is_not_nil(line:find("aborted: 1 ackTimeout", 1, true),
                 "got: " .. line)
-            assert.is_not_nil(line:find("session ended by ack timeout at chunk 1/", 1, true),
-                "the verdict still names the ending, got: " .. line)
+            assert.is_not_nil(line:find("session ended by ack timeout at chunk 2/", 1, true),
+                "the verdict names the chunk in flight, got: " .. line)
         end)
 
         -- A send-completion callback cannot be cancelled. The receiver NACKs
-        -- chunk 2 while that chunk's last attempt is still queued, so
-        -- HandleNack moves the send index below it. The attempt then finishes
-        -- transmitting and sets an ACK timer for chunk 2. If that timer runs
-        -- out before the NACK's resend goes out, the chunk that used up its
-        -- attempts is chunk 2, the timer's own, while the index names chunk 1,
-        -- acked long before. The first cut of #281 tagged the index here and
-        -- so tagged nothing; its code review found this shape.
+        -- chunk 2 while that chunk's last attempt is still queued. Since #296
+        -- the NACK asks for the chunk owed rather than moving the index below
+        -- it, and an attempt the receiver has already refused arms no ladder
+        -- when it finally transmits: the resend's own completion does. The
+        -- ladder then gives up on chunk 2, the chunk it was waiting on. The
+        -- first cut of #281 tagged the index here and so tagged nothing; its
+        -- code review found this shape.
         it("gives up on the chunk its own timer was waiting on, not the send index", function()
             local completeOldest, held = holdCallbacks()
 
@@ -2864,13 +2865,19 @@ describe("Sync send path", function()
             assert.equals(1, #held, "chunk 2's last attempt should still be queued")
 
             GBL:HandleNack("OfficerB", { chunk = 2 })
-            assert.equals(1, state().sendChunkIndex,
-                "the NACK should have moved the index below chunk 2")
-            -- Chunk 2's last attempt finishes transmitting. The NACK's resend
-            -- has not gone out yet.
+            assert.equals(2, state().sendChunkIndex,
+                "the NACK asks for the chunk owed and moves nothing")
+            -- Chunk 2's refused attempt finishes transmitting. The NACK's
+            -- resend has not gone out yet, and this completion arms nothing.
+            completeOldest()
+            assert.equals(0, Helpers.timersAt(GBL.SYNC_ACK_TIMEOUT),
+                "an attempt the receiver refused arms no ladder")
+            MockWoW.serverTime = MockWoW.serverTime + 10
+            fireNextChunkDelay()
+            assert.equals(1, #held, "the resend should be queued")
             completeOldest()
             assert.equals(1, Helpers.timersAt(GBL.SYNC_ACK_TIMEOUT),
-                "the only live ACK timer should be the one chunk 2's callback set")
+                "the resend's completion arms the ladder")
             local outcomes = state().chunkOutcomes
 
             fireAckTimeout(GBL.SYNC_ACK_TIMEOUT)
@@ -3072,8 +3079,9 @@ describe("Sync send path", function()
             -- A pending chunk at the index has its own ACK timer to resend it.
             -- A stray SendNextChunk, the call a stale deferred chain makes (the
             -- overlap overlapTotal counts), must not put it out a second time:
-            -- only a chunk the pause left unanswered is resent. What does go
-            -- out instead is that overlap, and is deliberately not pinned.
+            -- only a chunk the pause left unanswered is resent. Since #296
+            -- nothing goes out at all: the call finds the chunk owed and
+            -- returns, pinned in the chunk-owed describe below.
             it("does not resend a chunk the pause never touched", function()
                 startSend(12)
                 assert.equals("pending", state().chunkOutcomes[1].outcome,
@@ -3094,8 +3102,9 @@ describe("Sync send path", function()
             -- send defers on ChatThrottleLib, which is usual straight after a
             -- loading screen. A genuine ACK in that window then reads as stale.
             -- The ACK's own next-chunk timer is still pending at the end, a
-            -- second send chain beside the backoff's; firing it advances
-            -- past chunk 3 unacknowledged, which is #306.
+            -- second send chain beside the backoff's; it used to advance past
+            -- chunk 3 unacknowledged (#306), and since #296 it finds chunk 3
+            -- owed and issues nothing.
             it("accepts the paused chunk's ACK while the resume waits on ChatThrottleLib", function()
                 startSend(12)
                 advanceTo(2)
@@ -3113,6 +3122,14 @@ describe("Sync send path", function()
                 _G.ChatThrottleLib = nil
                 Helpers.fireTimersAt(GBL.SYNC_CTL_BACKOFF_DELAY)
                 assert.same({ 3 }, chunksSentSince(mark))
+                MockWoW.serverTime = MockWoW.serverTime + 10
+                fireNextChunkDelay()
+                assert.is_true(GBL:GetSyncStatus().sending,
+                    "the second chain must not run off the end and report the send complete")
+                assert.same({ 3 }, chunksSentSince(mark),
+                    "the second chain must not move past chunk 3 unacknowledged")
+                assert.equals(3, state().sendChunkIndex)
+                assert.equals("pending", state().chunkOutcomes[3].outcome)
             end)
 
             -- #284: a chunk still queued at the loading screen finishes during
@@ -3191,9 +3208,10 @@ describe("Sync send path", function()
                 assert.same({ 1 }, chunksSentSince(mark))
             end)
 
-            -- The NACK's mark belongs to one pass of the chunk. Once the chunk
-            -- goes out again, a later loading screen resends it as usual.
-            it("resends a chunk paused again after a NACK had once moved past it", function()
+            -- A NACK that moves the send past the paused chunk settles that
+            -- chunk (#296), and the chunk now in flight is what a later
+            -- loading screen pauses and resends.
+            it("resends the chunk in flight at a second pause after a NACK moved past the first", function()
                 startSend(12)
                 advanceTo(2)
                 GBL:OnLoadingScreenStart()
@@ -3201,18 +3219,15 @@ describe("Sync send path", function()
                 GBL:OnLoadingScreenEnd()
                 cooldown()
                 assert.equals(3, state().sendChunkIndex, "fixture: chunk 3 in flight")
-
-                GBL:HandleNack("OfficerB", { chunk = 2 })
-                MockWoW.serverTime = MockWoW.serverTime + 10
-                fireNextChunkDelay()
-                assert.equals(2, state().sendChunkIndex, "fixture: chunk 2 back in flight")
                 GBL:OnLoadingScreenStart()
                 GBL:OnLoadingScreenEnd()
                 local mark = #MockAce.sentCommMessages
 
                 cooldown()
 
-                assert.same({ 2 }, chunksSentSince(mark))
+                assert.same({ 3 }, chunksSentSince(mark))
+                assert.equals("ok", state().chunkOutcomes[2].outcome,
+                    "the NACK settled chunk 2 and nothing resends it")
             end)
 
             -- A NACK past the chunk in flight says the receiver has it, so the
@@ -3253,10 +3268,9 @@ describe("Sync send path", function()
             end)
 
             -- The reset is for a NACK past the chunk in flight. While a ladder
-            -- retry waits on ChatThrottleLib the index sits one below the chunk
-            -- still owed, on an acked chunk, and a NACK for the owed chunk is
-            -- its own ladder asking again: the count stays, as it does for a
-            -- NACK naming the chunk in flight.
+            -- retry waits on ChatThrottleLib the chunk owed is still the one
+            -- in flight (#296), and a NACK for it is its own ladder asking
+            -- again: the count stays.
             it("keeps the retries of a chunk whose deferred retry a NACK asks for", function()
                 startSend(12)
                 advanceTo(2)
@@ -3265,7 +3279,8 @@ describe("Sync send path", function()
                 _G.ChatThrottleLib = { avail = 100 }
                 MockWoW.serverTime = MockWoW.serverTime + 10
                 fireAckTimeout(GBL.SYNC_ACK_TIMEOUT)
-                assert.equals(1, state().sendChunkIndex, "fixture: retry of chunk 2 deferred")
+                assert.equals(2, state().sendChunkIndex,
+                    "fixture: retry of chunk 2 deferred, the index stays on the chunk owed")
                 assert.equals(2, state().sendRetryCount, "fixture: two retries on chunk 2")
 
                 GBL:HandleNack("OfficerB", { chunk = 2 })
@@ -3300,6 +3315,272 @@ describe("Sync send path", function()
                 assert.equals("ok", state().chunkOutcomes[2].outcome)
                 assert.is_nil(state().chunkOutcomes[2].wireToAck,
                     "a reading across the loading screen is not a wire-to-ACK time")
+            end)
+
+            -- The sender holds one number, the chunk it owes: issued and not
+            -- yet confirmed, written only at issue, never stepped back (#296).
+            -- A resend is a request SendNextChunk answers; a confirmation is
+            -- the outcome word ok that it advances past. A stray deferred
+            -- chain, a late callback, a NACK for any other chunk and a
+            -- duplicate ACK are all refused by reading those two facts, which
+            -- is what closes #306's three routes and #296's three results.
+            -- Nested here for the #295 helpers; #299 lifts them.
+            describe("the chunk owed (#296)", function()
+                it("issues one chunk when the same ACK arrives twice", function()
+                    startSend(12)
+                    assert.equals("pending", state().chunkOutcomes[1].outcome,
+                        "fixture: chunk 1 in flight")
+                    GBL:HandleAck("OfficerB", { chunk = 1 })
+                    local timers = #MockWoW.pendingTimers
+                    GBL:HandleAck("OfficerB", { chunk = 1 })
+                    assert.equals(timers, #MockWoW.pendingTimers,
+                        "a duplicate ACK must schedule nothing")
+                    assert.is_true(logged("Duplicate ACK from OfficerB for chunk 1 - ignored"))
+                    local mark = #MockAce.sentCommMessages
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    fireNextChunkDelay()
+                    assert.same({ 2 }, chunksSentSince(mark))
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    fireNextChunkDelay()
+                    assert.same({ 2 }, chunksSentSince(mark),
+                        "a second chain must not issue chunk 3 with chunk 2 unacknowledged")
+                    assert.equals("pending", state().chunkOutcomes[2].outcome)
+                    assert.is_nil(state().chunkOutcomes[3])
+                end)
+
+                it("issues nothing on a stray call while the chunk owed is unacknowledged", function()
+                    startSend(12)
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    local mark = #MockAce.sentCommMessages
+
+                    GBL:SendNextChunk()
+
+                    assert.same({}, chunksSentSince(mark))
+                    assert.equals(1, state().sendChunkIndex)
+                    assert.equals(1, state().chunkOutcomes[1].attempts)
+                    assert.is_true(GBL:GetSyncStatus().sending)
+                end)
+
+                -- #296's first result: the NACK's resend defers, and the ACK
+                -- ladder of the attempt the receiver refused used to step the
+                -- index onto chunk 1 and resend it, booking an ackTimeout onto
+                -- a delivered chunk.
+                it("resends only the chunk owed when a NACK's resend is deferred", function()
+                    local completeOldest = holdCallbacks()
+                    startSend(8)
+                    completeOldest()
+                    GBL:HandleAck("OfficerB", { chunk = 1 })
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    fireNextChunkDelay()
+                    assert.equals(2, state().sendChunkIndex, "fixture: chunk 2 queued")
+                    local outcomes = state().chunkOutcomes
+
+                    GBL:HandleNack("OfficerB", { chunk = 2 })
+                    assert.equals(2, state().sendChunkIndex, "the index stays on the chunk owed")
+                    completeOldest()
+                    assert.equals(0, Helpers.timersAt(GBL.SYNC_ACK_TIMEOUT),
+                        "a NACKed attempt's completion arms no ladder")
+                    _G.ChatThrottleLib = { avail = 100 }
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    local mark = #MockAce.sentCommMessages
+                    fireNextChunkDelay()
+                    assert.same({}, chunksSentSince(mark), "fixture: the resend should defer")
+                    MockWoW.serverTime = MockWoW.serverTime + GBL.SYNC_ACK_TIMEOUT
+                    assert.equals(0, Helpers.timersAt(GBL.SYNC_ACK_TIMEOUT),
+                        "nothing may retry chunk 1 while chunk 2 waits on ChatThrottleLib")
+                    assert.same({}, outcomes[1].retryReasons)
+                    assert.equals("ok", outcomes[1].outcome)
+                    _G.ChatThrottleLib = nil
+                    Helpers.fireTimersAt(GBL.SYNC_CTL_BACKOFF_DELAY)
+                    assert.same({ 2 }, chunksSentSince(mark),
+                        "the deferred resend puts chunk 2 out once and chunk 1 never")
+                end)
+
+                -- #296's second result: a ladder retry deferred on
+                -- ChatThrottleLib used to leave the index one below the chunk
+                -- owed, so the chunk's genuine ACK read as stale.
+                it("accepts the owed chunk's ACK while a ladder retry waits on ChatThrottleLib", function()
+                    startSend(12)
+                    advanceTo(2)
+                    _G.ChatThrottleLib = { avail = 100 }
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    local mark = #MockAce.sentCommMessages
+                    fireAckTimeout(GBL.SYNC_ACK_TIMEOUT)
+                    assert.same({}, chunksSentSince(mark), "fixture: the retry should defer")
+                    assert.equals(2, state().sendChunkIndex, "the index stays on the chunk owed")
+
+                    GBL:HandleAck("OfficerB", { chunk = 2 })
+
+                    assert.equals("ok", state().chunkOutcomes[2].outcome)
+                    assert.is_false(logged("Discarded stale ACK for chunk 2"))
+                    assert.equals(0, state().sendRetryCount)
+                    _G.ChatThrottleLib = nil
+                    Helpers.fireTimersAt(GBL.SYNC_CTL_BACKOFF_DELAY)
+                    assert.same({ 3 }, chunksSentSince(mark),
+                        "the deferred retry finds chunk 2 acknowledged and moves on")
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    fireNextChunkDelay()
+                    assert.same({ 3 }, chunksSentSince(mark),
+                        "the ACK's own chain finds chunk 3 owed and issues nothing")
+                end)
+
+                -- #296's third result: a NACK for chunk 1 used to set the
+                -- index to 0, and a deferred resend then reported the send
+                -- complete from a chunk that does not exist.
+                it("keeps the send on chunk 1 when a NACK asks for it", function()
+                    local completeOldest = holdCallbacks()
+                    startSend(12)
+
+                    GBL:HandleNack("OfficerB", { chunk = 1 })
+
+                    assert.equals(1, state().sendChunkIndex,
+                        "the index never goes below the first chunk")
+                    completeOldest()
+                    assert.equals(0, Helpers.timersAt(GBL.SYNC_ACK_TIMEOUT),
+                        "the refused attempt arms no ladder")
+                    _G.ChatThrottleLib = { avail = 100 }
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    local mark = #MockAce.sentCommMessages
+                    fireNextChunkDelay()
+                    assert.same({}, chunksSentSince(mark), "fixture: the resend should defer")
+                    MockWoW.serverTime = MockWoW.serverTime + GBL.SYNC_ACK_TIMEOUT
+                    assert.is_true(GBL:GetSyncStatus().sending)
+                    assert.is_nil(outcomesLine(), "no block: the send is not over")
+                    assert.is_false(logged("session complete"))
+                    _G.ChatThrottleLib = nil
+                    Helpers.fireTimersAt(GBL.SYNC_CTL_BACKOFF_DELAY)
+                    assert.same({ 1 }, chunksSentSince(mark))
+                    assert.equals(1, state().sendChunkIndex)
+                end)
+
+                it("refuses a NACK whose chunk is not a number without raising", function()
+                    startSend(12)
+                    local timer = state().sendTimer
+                    assert.is_not_nil(timer, "fixture: chunk 1's ladder is armed")
+
+                    assert.has_no.errors(function()
+                        GBL:HandleNack("OfficerB", { chunk = "2" })
+                    end)
+
+                    assert.equals(1, state().sendChunkIndex)
+                    assert.equals(timer, state().sendTimer)
+                    assert.falsy(timer.cancelled, "the ladder stays armed")
+                    assert.equals(0, state().nacksReceivedDuringSync or 0)
+                    assert.is_true(logged("NACK from OfficerB for chunk 2, outside chunks 1 to"))
+                end)
+
+                -- The backward half: every chunk below the one owed is one the
+                -- receiver confirmed, so a NACK for it is stale.
+                it("ignores a NACK for a chunk below the one owed", function()
+                    startSend(12)
+                    advanceTo(3)
+                    local timer = state().sendTimer
+
+                    GBL:HandleNack("OfficerB", { chunk = 1 })
+
+                    assert.equals(3, state().sendChunkIndex)
+                    assert.equals(timer, state().sendTimer)
+                    assert.falsy(timer.cancelled, "the ladder stays armed")
+                    assert.equals(0, state().nacksReceivedDuringSync or 0)
+                    assert.is_true(logged("NACK from OfficerB for chunk 1,"
+                        .. " but chunk 1 was already acknowledged - ignored"))
+                end)
+
+                it("ignores a NACK for the chunk owed once its ACK has landed", function()
+                    startSend(12)
+                    advanceTo(2)
+                    GBL:HandleAck("OfficerB", { chunk = 2 })
+                    local outcomes = state().chunkOutcomes
+
+                    GBL:HandleNack("OfficerB", { chunk = 2 })
+
+                    assert.equals(2, state().sendChunkIndex)
+                    assert.same({}, outcomes[2].retryReasons,
+                        "no nack is booked onto a delivered chunk")
+                    assert.equals(0, state().nacksReceivedDuringSync or 0)
+                    assert.is_true(logged("NACK from OfficerB for chunk 2,"
+                        .. " but chunk 2 was already acknowledged - ignored"))
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    local mark = #MockAce.sentCommMessages
+                    fireNextChunkDelay()
+                    assert.same({ 3 }, chunksSentSince(mark))
+                end)
+
+                -- A NACK for the chunk after the owed one confirms the owed
+                -- one, and the send moves on before that chunk's queued
+                -- attempt has transmitted. Its late completion belongs to a
+                -- chunk the send has passed: no anchor, no ladder.
+                it("stamps no wire anchor for a chunk the send has moved past", function()
+                    local completeOldest = holdCallbacks()
+                    startSend(12)
+                    assert.equals(0, state().sendChunkTransmittedAt,
+                        "fixture: nothing transmitted yet")
+
+                    GBL:HandleNack("OfficerB", { chunk = 2 })
+
+                    assert.equals("ok", state().chunkOutcomes[1].outcome,
+                        "a NACK for the chunk after the owed one confirms it")
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    fireNextChunkDelay()
+                    assert.equals(2, state().sendChunkIndex, "fixture: chunk 2 issued")
+                    completeOldest()
+                    assert.equals(0, state().sendChunkTransmittedAt,
+                        "chunk 1's late completion is not the anchor for chunk 2")
+                    assert.equals(0, Helpers.timersAt(GBL.SYNC_ACK_TIMEOUT))
+                    assert.is_true(logged("send on chunk 2, no ACK timer"))
+                    completeOldest()
+                    assert.is_true(state().sendChunkTransmittedAt > 0)
+                    assert.equals(1, Helpers.timersAt(GBL.SYNC_ACK_TIMEOUT))
+                end)
+
+                -- #298: the 120s hard timer tags its own chunk, so a send the
+                -- game never finished transmitting has a word of its own.
+                it("counts a send the hard timer ended as stalled, on the chunk it was waiting on", function()
+                    holdCallbacks()
+                    startSend(12)
+                    local outcomes = state().chunkOutcomes
+
+                    Helpers.fireTimersAt(GBL.SYNC_SEND_HARD_TIMEOUT)
+
+                    assert.is_false(GBL:GetSyncStatus().sending)
+                    assert.equals("stallAbort", outcomes[1].outcome)
+                    local line = outcomesLine()
+                    assert.is_not_nil(line, "no Sync outcomes line to read")
+                    assert.is_not_nil(line:find("+ 1 stalled", 1, true), "got: " .. line)
+                    assert.is_not_nil(line:find("session ended by send stalled at chunk 1/", 1, true),
+                        "got: " .. line)
+                end)
+
+                -- #298: a chunk left pending at the end of a send is counted,
+                -- so the outcomes line accounts for every chunk. No path leaves
+                -- a settled chunk pending once the send holds one owed chunk;
+                -- the term is the invariant's reader, so the state is set by
+                -- hand.
+                it("counts the chunks a send ended with still unanswered", function()
+                    startSend(12)
+                    advanceTo(2)
+                    local outcomes = state().chunkOutcomes
+                    outcomes[1].outcome = "pending"
+
+                    GBL:HandleBusy("OfficerB", { reason = "combat" })
+
+                    local line = outcomesLine()
+                    assert.is_not_nil(line, "no Sync outcomes line to read")
+                    assert.is_not_nil(line:find("+ 1 busy", 1, true), "got: " .. line)
+                    assert.is_not_nil(line:find("+ 1 unresolved", 1, true), "got: " .. line)
+                end)
+
+                it("reports no stall and nothing unresolved on a send that completes", function()
+                    startSend(12)
+
+                    Sync.drainSend(GBL, "OfficerB")
+
+                    assert.is_false(GBL:GetSyncStatus().sending)
+                    local line = outcomesLine()
+                    assert.is_not_nil(line, "no Sync outcomes line to read")
+                    assert.is_not_nil(line:find("+ 0 stalled + 0 unresolved, session complete", 1, true),
+                        "got: " .. line)
+                end)
             end)
 
             -- #284: a send-completion callback that lands while sync is
@@ -3363,7 +3644,8 @@ describe("Sync send path", function()
                 end)
 
                 -- As in the #295 case above, the ACK's own next-chunk timer
-                -- is left pending: a second send chain, which is #306.
+                -- is left pending: a second send chain (#306), which since
+                -- #296 finds chunk 3 owed and issues nothing.
                 it("accepts the chunk's ACK while the resume waits on ChatThrottleLib", function()
                     local completeOldest = queueChunk2()
                     GBL:OnLoadingScreenStart()
@@ -3383,6 +3665,13 @@ describe("Sync send path", function()
                     _G.ChatThrottleLib = nil
                     Helpers.fireTimersAt(GBL.SYNC_CTL_BACKOFF_DELAY)
                     assert.same({ 3 }, chunksSentSince(mark))
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    fireNextChunkDelay()
+                    assert.is_true(GBL:GetSyncStatus().sending,
+                        "the ACK's own chain must not run off the end and report the send complete")
+                    assert.same({ 3 }, chunksSentSince(mark),
+                        "the ACK's own chain must not move past chunk 3 unacknowledged")
+                    assert.equals("pending", state().chunkOutcomes[3].outcome)
                 end)
 
                 it("times no ACK across the pause for a chunk sent before the loading screen", function()
@@ -3515,13 +3804,15 @@ describe("Sync send path", function()
                 return out
             end
 
-            assert.same({ "HandleAck:ok", "SendNextChunk:pending" }, sorted(literalWrites),
-                "only the ACK and the chunk's own issue may write an outcome word")
+            assert.same({ "HandleAck:ok", "HandleNack:ok", "SendNextChunk:pending" },
+                sorted(literalWrites),
+                "only the ACK, a NACK for the chunk after the owed one (#296),"
+                    .. " and the chunk's own issue may write an outcome word")
             assert.same({ "_TagInFlightChunk" }, sorted(variableWrites),
                 "only the helper may write an outcome it was handed")
             local tagged = sorted(words)
             assert.same({ "aborted", "busyAbort", "combatAbort", "disabledAbort",
-                "sendFailed", "zoneAbort" }, tagged)
+                "sendFailed", "stallAbort", "zoneAbort" }, tagged)
 
             local counter = table.concat(code, "\n"):match("local outcomes = (%b{})")
             assert.is_not_nil(counter, "could not find FinishSending's outcome counter")
