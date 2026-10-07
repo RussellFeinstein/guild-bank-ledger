@@ -3533,6 +3533,40 @@ describe("Sync send path", function()
                     assert.equals(1, Helpers.timersAt(GBL.SYNC_ACK_TIMEOUT))
                 end)
 
+                -- A late ACK answers the first attempt of a chunk while its
+                -- retry is still queued. The retry's completion then finds its
+                -- chunk acknowledged and arms nothing: a ladder armed here
+                -- would book an ackTimeout onto a delivered chunk and issue the
+                -- next chunk early. Late ACKs are what the 2026-09-02 record is
+                -- made of. Found by a surviving mutation (dropping the pending
+                -- check from the arm guard), which the pause case alone could
+                -- not catch because the pause also sets the resend request.
+                it("arms no ladder for a retry whose chunk was acknowledged while it was queued", function()
+                    local completeOldest = holdCallbacks()
+                    startSend(12)
+                    completeOldest()
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    fireAckTimeout(GBL.SYNC_ACK_TIMEOUT)
+                    assert.equals(1, state().sendChunkIndex, "fixture: chunk 1's retry queued")
+                    local outcomes = state().chunkOutcomes
+                    assert.same({ "ackTimeout" }, outcomes[1].retryReasons,
+                        "fixture: one retry booked")
+
+                    GBL:HandleAck("OfficerB", { chunk = 1 })
+                    completeOldest()
+
+                    assert.equals(0, Helpers.timersAt(GBL.SYNC_ACK_TIMEOUT),
+                        "a retry completing after its chunk's ACK arms no ladder")
+                    assert.is_true(logged("acked, no ACK timer"))
+                    MockWoW.serverTime = MockWoW.serverTime + GBL.SYNC_ACK_TIMEOUT
+                    assert.same({ "ackTimeout" }, outcomes[1].retryReasons,
+                        "no ackTimeout is booked onto a delivered chunk")
+                    MockWoW.serverTime = MockWoW.serverTime + 10
+                    local mark = #MockAce.sentCommMessages
+                    fireNextChunkDelay()
+                    assert.same({ 2 }, chunksSentSince(mark))
+                end)
+
                 -- #298: the 120s hard timer tags its own chunk, so a send the
                 -- game never finished transmitting has a word of its own.
                 it("counts a send the hard timer ended as stalled, on the chunk it was waiting on", function()
