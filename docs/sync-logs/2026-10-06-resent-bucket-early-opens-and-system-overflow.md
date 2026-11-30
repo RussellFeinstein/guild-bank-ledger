@@ -55,7 +55,39 @@ Session 9 reads `dropped system:847`. Of the 300 lines kept, 248 are `Restock AH
 
 ## Diagnosis
 
-Not written yet. This record was committed as evidence first, and the reading is added in a later commit.
+Added on 2026-11-30, after a code review of the convergence path on `main` at `3cd3d8e` (what a serve selects, what a receive stores, what the cleanup removes) and a run of the real `CleanupWithEventCounts` over copies of the two saved stores, in memory. Nothing here was read from the receiving side: neither peer's store or log is available.
+
+### Why the one bucket was sent three times
+
+1. **Each session sent the newest bucket alone.** `capped: 405 bucket(s) deferred` is the session cap doing its work. The tranche line reads `1 in last tranche, 0 unchanged (demoted)`: this client was at the bank, the bucket grew between sessions (384, 392, 393 records), so it never counted as unchanged and went first again.
+2. **The receiver stored part of it and its cleanup removed about as much.** That is section 1's reading of the two receipts.
+3. **The sender was offering records its own counts do not allow.** Run over the store saved at 23:23 UTC that night, the real cleanup removes 58 records, 45 of them from the six-hour bucket starting 18:00 UTC, which is the bucket being sent. Run over the store saved the next day it removes none.
+4. **Those 58 did go, at the next login.** The record totals of the two saves close exactly: 19,687 less 58, plus the 200 stored at the session 10 open, less the 126 its cleanup removed, plus the 3 its later reads stored, is 19,706. Neither login pass writes a line, so the arithmetic is the only trace.
+5. **The counts are too small for a busy hour.** An event count is the most identical entries one read of a log has shown (`StoreBatchRecords` in `src/Dedup.lua`), kept as a high-water mark, and a log shows 25 entries. The largest cluster the cleanup trims is 55 records of one move prefix inside one hour, against a count of 25. The sort log for that hour has 40 splits of that item from that tab. So at least 15 of the 30 records removed from that cluster were moves that happened, and up to 15 may be copies a rescan stored again.
+
+So the loop in section 1 has a sender half and a receiver half. The sender holds more records in a cluster than any count allows, some of them real. Every receiver's cleanup removes them on arrival, the bucket never matches, and while the sender stays at the bank nothing older than that bucket is sent.
+
+### The review's ten findings against these lines and this store
+
+| # | Finding | What the capture or the store says |
+|---|---|---|
+| 1 | The demote memory is replaced each session, so a capped serve alternates between its two newest tranches (reproduced in a scratch spec) | Not seen as an alternation. Its neighbour is: a bucket that keeps changing is never demoted, and 405 buckets wait behind it |
+| 2 | Two records one hour slot apart with the same prefix and occurrence collapse into one on a receiver, which renames it each session (reproduced) | Not visible from the sending side. The store holds 289 such pairs |
+| 3 | Two stores with equal counts and different ids for the same events swap ids every round | Not seen. This client was ahead on every round here |
+| 4 | A cleanup's id rebuild leaves a store disagreeing with a peer that has not trimmed (reproduced) | On this store the rebuild after removing 58 left no id that was not already present |
+| 5 | A record with an invalid timestamp is re-keyed by a cleanup and then stored again (reproduced) | The epoch-0 bucket heads every `Differing dates` line. The re-keying is not visible here. #93 holds the bucket |
+| 6 | A chain of repeats under an hour apart is trimmed to its largest single-hour count, and stores keep different survivors (reproduced) | In the store: 3 chains span more than one hour slot and lose 7 records, one of them 9 records against counts of 4 and 4 |
+| 7 | The foreign-realm twin drop is decided from each client's own roster cache | Not seen |
+| 8 | A holder of surplus copies with no count is pulled from again every round | The store-and-trim loop is what the receipts show, with the counts present on the sender and too small, not absent |
+| 9 | The side ahead by record count never pulls | On every Flameus round: `verdict=superset-skip` and `Bidirectional check: skipped - likely superset`. #345 holds it |
+| 10 | A record the receiver rejects stays in the sender's bucket hash and is sent every round | No receipt here carries a rejected count |
+
+### What is not settled
+
+- How many of the 58 were real events. The one cluster checked against the sort log has at least 15.
+- Whether Flameus's cleanup removed the same records the sender's own would. Its store is not here.
+- Why Eltherin-Area52's advertised count rose by 98 against a receipt of 302 stored.
+- Whether finding 1's alternation happens in play. A third complete session to one peer, with the first bucket unchanged, would show it.
 
 ## Raw log
 
