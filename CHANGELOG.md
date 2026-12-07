@@ -5,6 +5,11 @@ All notable changes to GuildBankLedger will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `/gbl ledgerlog` now shows what the duplicate cleanup removed. The cleanup runs when you log in, after the bank log is read, after a sync and from `/gbl cleanup`. Whenever it removes records, the ledger log names the groups of identical entries it trimmed, largest first: what they were, how many it kept and how many it removed, and whether the removed copies were read from the bank on this client or received from a guildmate. Until now a cleanup said at most how many records it removed, and the one at login said nothing. What the cleanup keeps and removes is unchanged.
+
 ## [0.43.5] - 2026-12-07
 
 ### Changed

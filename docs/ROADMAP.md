@@ -54,6 +54,7 @@ See [CHANGELOG.md](../CHANGELOG.md) for the full version history.
 - Surfaced on demand via `/gbl synclog`, `/gbl sortlog`, `/gbl systemlog`, `/gbl ledgerlog`, `/gbl logs` (master, interleaved by timestamp)
 - Audit panel removed from the Sync tab; logs are diagnostic artifacts, not always-visible UI
 - Transaction recording logs every bank log read to its own ledger channel (v0.42.0, #85): what each read found and stored per tab, and the entries it could not record
+- The duplicate cleanup names what it removed on the same channel (step 1 of #366): the caller, each trimmed group of identical records, and whether the removed copies were scanned here or received
 - Persistent capture (v0.36.0): every channel persists to `GuildBankLedgerAuditDB` per session (version-stamped headers, per-channel caps, 10-session rotation), managed via `/gbl audit`. On by default; nothing is transmitted. The opt-in uploader is phases 2-3 of docs/PLAN-audit-log-upload.md and stays unbuilt
 
 **Access control** (v0.15.0):
