@@ -3328,14 +3328,15 @@ end
 --- Write one of the cleanup's lines and charge it to the session's budget.
 --- Charged after the write, so a line that raised cost nothing and a set
 --- that stopped partway is charged for what reached the log. The line
---- that spends the budget is followed, once, by the one that says so.
+--- that spends the budget is followed by the one that says so. That is
+--- once a session with no flag to keep: the count passes the budget one
+--- line at a time, and nothing is written through here after it is spent.
 local function cleanupWrite(self, write, text)
     write(self, text)
     local used = (self._cleanupLinesUsed or 0) + 1
     self._cleanupLinesUsed = used
-    if used >= self.CLEANUP_LINE_BUDGET and not self._cleanupBudgetSaid then
-        self._cleanupBudgetSaid = true
-        self:LedgerInfo("Count cleanup: line budget of " .. self.CLEANUP_LINE_BUDGET
+    if used == self.CLEANUP_LINE_BUDGET then
+        self:LedgerInfo("Count cleanup: line budget of " .. used
             .. " spent, later passes this session are not listed")
     end
 end
