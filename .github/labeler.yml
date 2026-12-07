@@ -187,6 +187,5 @@
           - 'check-dev-link.sh'
           - 'CONTRIBUTING.md'
           - 'README.md'
-          - 'docs/ROADMAP.md'
           - 'docs/CURSEFORGE-DESCRIPTION.md'
           - 'docs/PROMPT-quality-audit.md'

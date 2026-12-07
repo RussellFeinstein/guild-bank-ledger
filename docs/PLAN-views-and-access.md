@@ -317,8 +317,8 @@ for everyone, because the two audiences ask different questions of the same rows
 Full access shows what the visual doc's section 6 draws, on the chassis, in this order: History
 (Transactions, Gold, Players as the in-tab switch), Bank (Sort, Restock; Layout when the write tier
 holds), Sync (the peer Table; access control and sort access for the GM), Help (Changelog, About),
-and the export (section 13). Players is the Consumption view renamed as the post-1.0 roadmap already
-says, with #204's exclusion list (the GM's administrative moves) as an officer setting on the
+and the export (section 13). Players is the Consumption view renamed as the post-1.0 list already
+says (#382), with #204's exclusion list (the GM's administrative moves) as an officer setting on the
 guild, not a preference. Nothing in the bank half changes here.
 
 ## 10. Data reach, and the promise the guild can make
@@ -431,7 +431,7 @@ footer rows there apply as written. The elements this view adds:
 
 The status cell on a member's row carries the same triple encoding as the leadership ledgers
 (`GetTxTypeDisplay`, `UI/Accessibility.lua:209`), which is the first time the README's claim would
-be true on the view most members see. The verification pass (ROADMAP gate 2) covers this view
+be true on the view most members see. The verification pass (#238) covers this view
 with the rest, on screen.
 
 ## 16. Testing
@@ -533,8 +533,9 @@ prefers.
   (`BuildConsumptionSummary` 55, `ComputeGoldLogSums` 172), `UI/SyncStatus.lua` (the access-control
   group 169-258), `spec/access_control_spec.lua`, `spec/ui/tab_visibility_spec.lua`,
   `spec/wire_contract_spec.lua` (HELLO parity 552-561).
-- `docs/DATA-MODEL.md`, `docs/ROADMAP.md`, `docs/CURSEFORGE-DESCRIPTION.md`, `README.md`,
-  `docs/PLAN-visual-overhaul.md`, `docs/PLAN-restock-ux.md` (section 12's contract shape).
+- `docs/DATA-MODEL.md`, `docs/ROADMAP.md` (removed 2026-12-07), `docs/CURSEFORGE-DESCRIPTION.md`,
+  `README.md`, `docs/PLAN-visual-overhaul.md`, `docs/PLAN-restock-ux.md` (section 12's contract
+  shape).
 - Issues #204, #88, #63, #52, #186, #187, #65, #206, #55, #214, #121, #75; milestones 9 and 10; the
   tracking issue #188.
 - Project memory: `project_member_facing_value` (April 2026, the framing), `project_deployment_model`,

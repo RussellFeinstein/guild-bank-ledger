@@ -103,9 +103,9 @@ had ever written it:
 
 `stockAlerts` was the model #71 followed for `teams`: a reserved key with a comment naming what
 reserves it is fine, and a reserved key without one is indistinguishable from an oversight. Neither
-comment carries a version. The one on `stockAlerts` dated the feature to a release `docs/ROADMAP.md`
-had since given to alt linking, so #71 dropped it rather than chase it, since the reservation is what
-matters.
+comment carries a version. The one on `stockAlerts` dated the feature to a release the roadmap file
+of the time had since given to alt linking, so #71 dropped it rather than chase it, since the
+reservation is what matters.
 
 ### `eventCounts` was the reverse case, until #71
 

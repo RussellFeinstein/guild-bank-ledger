@@ -52,7 +52,7 @@ The agent should ground every verdict in specific file paths or commit reference
 
 **Acceptance criteria if KEEP.** `selene.toml` config, CI job running selene, and at minimum one finding category that selene catches and luacheck does not, documented in CONTRIBUTING.md.
 
-**Acceptance criteria if DROP.** A short note in `docs/ROADMAP.md` (or this file's followup) explaining what selene was tried against and why it was not adopted, so future contributors do not relitigate the question without new evidence.
+**Acceptance criteria if DROP.** A short note in this file's followup explaining what selene was tried against and why it was not adopted, so future contributors do not relitigate the question without new evidence.
 
 ## Output expected from the agent
 
