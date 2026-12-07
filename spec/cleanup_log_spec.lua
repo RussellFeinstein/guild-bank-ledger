@@ -21,6 +21,9 @@
 -- player name can hold a space. Everything before it is key=value with
 -- no space inside a value.
 --
+-- A session writes at most GBL.CLEANUP_LINE_BUDGET of these lines, of every
+-- kind, then says once that the budget is spent and lists no later pass.
+--
 -- Every assertion here reads the log after the call returns. The line is
 -- written under pcall, so an assertion made from inside a stub would be
 -- swallowed along with the raise it was guarding against.
@@ -459,12 +462,21 @@ describe("Count cleanup lines (#366 step 1)", function()
 
         -- The cases above each drive one caller. This one reads the shipped
         -- sources, so a call site added later cannot quietly write on=unknown.
-        -- A line matcher: it cuts a line at its first `--` and does not follow
-        -- a call across lines, so a call that fails it on healthy code needs
+        -- Every line that names either function outside a comment, a string
+        -- or the function's own definition is a call site, and a call site
+        -- the matcher cannot read fails by name instead of dropping out of
+        -- the count. It cuts a line at its first `--` and does not follow a
+        -- call across lines, so a call it cannot read on healthy code needs
         -- reshaping, not an exemption.
         it("is passed as a literal off the list by every production call site", function()
             local allowed = {}
             for _, origin in ipairs(GBL.CLEANUP_ORIGINS or {}) do allowed[origin] = true end
+
+            --- Whether `text` holds `fn` as a whole identifier, so that
+            --- MigrateDeduplicateRecords does not count as DeduplicateRecords.
+            local function names(text, fn)
+                return text:find("%f[%w_]" .. fn .. "%f[^%w_]") ~= nil
+            end
 
             local toc = assert(io.open("GuildBankLedger.toc", "rb"))
             local tocText = toc:read("*a")
@@ -480,16 +492,24 @@ describe("Count cleanup lines (#366 step 1)", function()
                     for line in (fh:read("*a") .. "\n"):gmatch("(.-)\r?\n") do
                         lineNo = lineNo + 1
                         local code = line:gsub("%-%-.*$", "")
-                        local args = code:match(":DeduplicateRecords%s*%((.-)%)")
-                            or code:match(":CleanupWithEventCounts%s*%((.-)%)")
-                            or code:match("self%.DeduplicateRecords%s*,%s*self%s*,(.-)%)")
-                        if args and not code:match("^%s*function%s") then
+                        -- A name inside a string literal is prose, not a call.
+                        local bare = code:gsub('"[^"]*"', '""')
+                        if (names(bare, "DeduplicateRecords")
+                                or names(bare, "CleanupWithEventCounts"))
+                            and not code:match("^%s*function%s") then
                             sites = sites + 1
                             local where = path .. ":" .. lineNo
-                            local second = args:match("^%s*[%w_%.]+%s*,%s*([^,]+)")
+                            local args = code:match(":DeduplicateRecords%s*%((.-)%)")
+                                or code:match(":CleanupWithEventCounts%s*%((.-)%)")
+                                or code:match("%.DeduplicateRecords%s*,%s*self%s*,(.-)%)")
+                                or code:match("%.CleanupWithEventCounts%s*,%s*self%s*,(.-)%)")
+                            local second = args and args:match("^%s*[%w_%.]+%s*,%s*([^,]+)")
                             second = second and second:match("^%s*(.-)%s*$")
                             local literal = second and second:match('^"(%a+)"$')
-                            if second == "origin" then
+                            if not args then
+                                offenders[#offenders + 1] = where
+                                    .. " is a call the guard cannot read"
+                            elseif second == "origin" then
                                 forwarders[#forwarders + 1] = where
                             elseif not (literal and allowed[literal]) then
                                 offenders[#offenders + 1] = where .. " passes " .. tostring(second)
@@ -510,9 +530,9 @@ describe("Count cleanup lines (#366 step 1)", function()
     end)
 
     describe("how many clusters a pass names", function()
-        it("ships naming ten clusters, inside a session budget of 120 detail lines", function()
+        it("ships naming ten clusters, inside a session budget of 120 lines", function()
             assert.equals(10, GBL.CLEANUP_NAMED_CLUSTERS)
-            assert.equals(120, GBL.CLEANUP_DETAIL_BUDGET)
+            assert.equals(120, GBL.CLEANUP_LINE_BUDGET)
         end)
 
         it("names the ten largest removals first, ties in stored order, then counts the rest",
@@ -564,50 +584,69 @@ describe("Count cleanup lines (#366 step 1)", function()
         end)
     end)
 
-    describe("the session budget for detail lines", function()
+    -- One budget for every line the cleanup writes in a session: summaries,
+    -- clusters, the line for the rest and the warning. The first version
+    -- budgeted the detail alone, and the review found that a client trimming
+    -- after every receive then wrote a summary a pass with no end.
+    describe("the session budget for the cleanup's lines", function()
         --- Run one pass that trims `count` fresh clusters, items from `first`.
         local function pass(first, count)
             for n = 0, count - 1 do surplusItems(guildData, first + n, 2, 1) end
             return GBL:CleanupWithEventCounts(guildData, "manual")
         end
 
-        it("writes a pass's detail only when all of it fits what is left", function()
-            GBL.CLEANUP_DETAIL_BUDGET = 3
+        it("counts every line, and writes a pass's detail only when all of it fits", function()
+            GBL.CLEANUP_LINE_BUDGET = 7
 
-            pass(201, 1)   -- one line of three
-            pass(211, 3)   -- three will not fit the two left
-            pass(221, 3)   -- nor will the next three
-            pass(231, 2)   -- two fit exactly
-            pass(241, 1)   -- nothing is left
+            pass(201, 1)   -- a summary and one cluster: two of seven
+            pass(211, 5)   -- six lines will not fit the five left: the summary alone
+            pass(221, 3)   -- four lines fit the four left exactly
+            pass(231, 1)   -- nothing is left
 
             local lines = summaries()
-            assert.equals(5, #lines)
+            assert.equals(3, #lines, "the pass after the budget was spent is not listed")
             assert.is_true(has(lines[1], "clusters=1 named=1"), lines[1])
             assert.is_false(has(lines[1], "detail=capped"), lines[1])
-            assert.is_true(has(lines[2], "removed=3 clusters=3 named=0 detail=capped"), lines[2])
-            assert.is_true(has(lines[3], "removed=3 clusters=3 named=0 detail=capped"), lines[3])
-            assert.is_true(has(lines[4], "clusters=2 named=2"), lines[4])
-            assert.is_false(has(lines[4], "detail=capped"), lines[4])
-            assert.is_true(has(lines[5], "removed=1 clusters=1 named=0 detail=capped"), lines[5])
-            assert.equals(3, #clusters(), "the budget is three detail lines")
+            assert.is_true(has(lines[2], "removed=5 clusters=5 named=0 detail=capped"), lines[2])
+            assert.is_true(has(lines[3], "clusters=3 named=3"), lines[3])
+            assert.is_false(has(lines[3], "detail=capped"), lines[3])
+            assert.equals(4, #clusters())
         end)
 
-        it("counts the line for the rest against the budget", function()
-            GBL.CLEANUP_DETAIL_BUDGET = 10
-            pass(301, 11)  -- ten clusters and the line for the eleventh
+        it("says once that the budget is spent, and lists no pass after it", function()
+            GBL.CLEANUP_LINE_BUDGET = 2
+
+            pass(201, 1)   -- spends both lines
+            pass(211, 1)
+            pass(221, 1)
+
+            assert.same({
+                "Count cleanup: line budget of 2 spent, later passes this session are not listed",
+            }, startingWith("Count cleanup: line budget"))
+            assert.equals(1, #summaries())
+            -- The set's two lines and the notice, which is not charged.
+            assert.equals(3, #cleanupLines())
+        end)
+
+        it("counts the summary and the line for the rest against the budget", function()
+            -- Eleven clusters make twelve lines: the summary, ten clusters and
+            -- the line for the eleventh.
+            GBL.CLEANUP_LINE_BUDGET = 11
+            pass(301, 11)
             assert.is_true(has(summaries()[1], "detail=capped"), summaries()[1])
             assert.equals(0, #clusters())
             assert.equals(0, #mores())
 
-            GBL.CLEANUP_DETAIL_BUDGET = 11
+            build()
+            GBL.CLEANUP_LINE_BUDGET = 12
             pass(401, 11)
-            assert.is_false(has(summaries()[2], "detail=capped"), summaries()[2])
+            assert.is_false(has(summaries()[1], "detail=capped"), summaries()[1])
             assert.equals(10, #clusters())
             assert.equals(1, #mores())
         end)
 
         it("names the guild after detail=capped, so the guild stays the last field", function()
-            GBL.CLEANUP_DETAIL_BUDGET = 0
+            GBL.CLEANUP_LINE_BUDGET = 1
             surplusItems(guildData, 272195, 3, 1)
 
             GBL:CleanupWithEventCounts(guildData, "login", "Test Guild")
@@ -616,6 +655,93 @@ describe("Count cleanup lines (#366 step 1)", function()
                 "Count cleanup: on=login list=items removed=2 clusters=1 named=0"
                     .. " detail=capped guild=Test Guild",
             }, summaries())
+        end)
+
+        it("charges a set that could not be written only for its warning", function()
+            GBL.CLEANUP_LINE_BUDGET = 3
+            surplusItems(guildData, 272195, 3, 1)
+            local original = GBL.LedgerInfo
+            GBL.LedgerInfo = function() error("the log is on fire") end
+            GBL:CleanupWithEventCounts(guildData, "manual")   -- the warning: one line
+            GBL.LedgerInfo = original
+
+            surplusItems(guildData, 272196, 3, 1)
+            GBL:CleanupWithEventCounts(guildData, "manual")   -- a summary and a cluster
+
+            assert.equals(1, #clusters(), "two of the three lines were still there to spend")
+        end)
+
+        it("charges the warning, so a pass that fails every time cannot write without end",
+        function()
+            GBL.CLEANUP_LINE_BUDGET = 2
+            surplusItems(guildData, 272195, 3, 1)
+            local original = GBL.LedgerInfo
+            GBL.LedgerInfo = function() error("the log is on fire") end
+            GBL:CleanupWithEventCounts(guildData, "manual")
+            GBL.LedgerInfo = original
+
+            surplusItems(guildData, 272196, 3, 1)
+            GBL:CleanupWithEventCounts(guildData, "manual")
+
+            -- One line was left, which holds a summary and not its cluster.
+            assert.is_true(has(summaries()[1], "detail=capped"), summaries()[1])
+        end)
+
+        it("charges a set that stopped partway for the lines that reached the log", function()
+            GBL.CLEANUP_LINE_BUDGET = 10
+            for n = 0, 2 do surplusItems(guildData, 501 + n, 2, 1) end
+            -- The summary and the first cluster line are written, the second
+            -- cluster line raises and the warning follows: three lines.
+            local original, calls = GBL.LedgerInfo, 0
+            GBL.LedgerInfo = function(self, ...)
+                calls = calls + 1
+                if calls == 3 then error("the log caught fire partway") end
+                return original(self, ...)
+            end
+            GBL:CleanupWithEventCounts(guildData, "manual")
+            GBL.LedgerInfo = original
+            assert.equals(1, #clusters())
+            assert.equals(1, #logLines("ledger", "WARN"))
+
+            pass(511, 5)   -- six lines fit the seven left
+            pass(521, 1)   -- two do not fit the one left
+
+            local lines = summaries()
+            assert.equals(3, #lines)
+            assert.is_false(has(lines[2], "detail=capped"), lines[2])
+            assert.is_true(has(lines[3], "detail=capped"), lines[3])
+        end)
+    end)
+
+    -- The receive merges any number a peer sends as a count, and the trim's
+    -- loop keeps the whole part of it. The line says what the trim did.
+    describe("a count that is not a whole number", function()
+        it("is described as the trim applied it", function()
+            surplusItems(guildData, 272195, 3, 1.5)
+
+            GBL:CleanupWithEventCounts(guildData, "manual")
+
+            -- Two records left the array, whatever the trim's own sum came to.
+            assert.same({
+                "Count cleanup: on=manual list=items removed=2 clusters=1 named=1",
+            }, summaries())
+            local line = clusters()[1]
+            assert.is_true(has(line, " size=3 limit=1.5 removed=2 "), line)
+            assert.is_true(has(line, "kept=scan:1,sync:0,lag:0..0 "), line)
+            assert.is_true(has(line, "gone=scan:2,sync:0,lag:0..0 "), line)
+            assert.equals(0, #logLines("ledger", "WARN"))
+        end)
+
+        it("describes a count below one, which keeps nothing", function()
+            surplusItems(guildData, 272195, 2, 0.5)
+
+            GBL:CleanupWithEventCounts(guildData, "manual")
+
+            assert.is_true(has(summaries()[1], "removed=2 "), summaries()[1])
+            local line = clusters()[1]
+            assert.is_true(has(line, " size=2 limit=0.5 removed=2 "), line)
+            assert.is_true(has(line, "kept=scan:0,sync:0,lag:? "), line)
+            assert.is_true(has(line, "gone=scan:2,sync:0,lag:0..0 "), line)
         end)
     end)
 
@@ -746,20 +872,6 @@ describe("Count cleanup lines (#366 step 1)", function()
             assert.equals(2, removed)
             assert.equals(1, #guildData.transactions)
             assert.is_string(guildData.transactions[1].id)
-        end)
-
-        it("spends none of the budget on a set it did not write", function()
-            GBL.CLEANUP_DETAIL_BUDGET = 1
-            surplusItems(guildData, 272195, 3, 1)
-            local original = GBL.LedgerInfo
-            GBL.LedgerInfo = function() error("the log is on fire") end
-            GBL:CleanupWithEventCounts(guildData, "manual")
-            GBL.LedgerInfo = original
-
-            surplusItems(guildData, 272196, 3, 1)
-            GBL:CleanupWithEventCounts(guildData, "manual")
-
-            assert.equals(1, #clusters(), "the one budgeted line was still there to spend")
         end)
     end)
 end)
