@@ -113,8 +113,9 @@ single pipe.
 vocabulary, a pagination model, five accessibility dimensions per element); #206 (the Layout tab
 audit); #55 (the Sort tab flow); #214 (the Restock tab half of rebuild step 2, next in #188's
 order); #65 (no in-game accessibility control); #164 (rings on pooled frames); #86 (cell rendering
-onto column definitions); #43, #63, #88. ROADMAP gate 2 for v1.0: keyboard navigation end to end
-across every widget, focus indicators verified, palettes validated against WCAG AAA.
+onto column definitions); #43, #63, #88. Point 2 of the `v1.0 release` milestone: keyboard
+navigation end to end across every widget, focus indicators verified, palettes validated against
+WCAG AAA.
 
 ## 3. The point of view, and the banned list
 
@@ -205,8 +206,9 @@ Every normal-mode key clears AA (4.5:1) on this ground. On the documented `#1a1a
 deuteranopia MOVE falls to 4.25 and fails AA, which the darker ground repairs.
 
 **The high-contrast set does not meet its own claim.** `UI/Accessibility.lua:73` says "7:1+ contrast
-(WCAG AAA)", the CurseForge description says "High contrast mode (WCAG AAA)", and ROADMAP gate 2
-says the palettes will be validated against AAA. Measured: HC `WITHDRAW #FF3333` is 5.77 on pure
+(WCAG AAA)", the CurseForge description says "High contrast mode (WCAG AAA)", and point 2 of the
+`v1.0 release` milestone says the palettes will be validated against AAA. Measured: HC
+`WITHDRAW #FF3333` is 5.77 on pure
 black, 4.78 on `#1a1a1a` and 5.14 on the new ground; HC `MOVE #6699FF` is 7.57, 6.27 and 6.73; the
 deuteranopia HC `MOVE #B366FF` is 6.26, 5.19 and 5.57; the protanopia and deuteranopia HC
 `DEPOSIT #3399FF` is 7.14, 5.92 and 6.35. A saturated red cannot reach 7:1 on any dark ground, so
@@ -362,7 +364,8 @@ it in review. Absorbs #204's Transactions half, #86, #63 (the season entry in th
 column in `muted` labels and `ink` values, repairs and withdrawals told apart by the status cell's
 text (#204's "a member cannot tell a manual gold withdrawal from a repair").
 
-**History > Players.** The Consumption view under the roadmap's own rename, a leadership view:
+**History > Players.** The Consumption view under the rename the post-1.0 list gives it (#382), a
+leadership view:
 the guild totals as a row of label-and-value pairs (label in `muted`, value in `ink`, the label
 folded into the value where it reads better: "47 flasks" rather than "Flasks: 47"), then the
 per-player Table, with #204's exclusion list (the GM's administrative moves) as an officer setting
@@ -424,7 +427,7 @@ the game until Tab enters the walk), one focus order per view registered through
 | Banner | not focusable; read as text | none | text-carried | from the font object | the line |
 | Footer | not focusable | none | text-carried | from the font object | the line |
 
-The verification pass (ROADMAP gate 2) runs after the last view moves, on screen, per the standing
+The verification pass (#238) runs after the last view moves, on screen, per the standing
 rule that a claim about a UI is made after the pixels are seen: tabbing advances through every
 element above on every view, the ring is visible on each, every state reads with colour off, the
 frame is usable at font size 8 and 24 without clipping.
@@ -504,7 +507,7 @@ in-game check it promised.
 - **Step 6, Sort (M, after #55).** The plan Table and the status cell, once #55 has decided the
   flow.
 - **Step 7, Layout (L).** #206's sweep on the chassis; the nested TabGroup goes.
-- **Step 8, the accessibility verification pass.** ROADMAP gate 2, over every rebuilt view, on
+- **Step 8, the accessibility verification pass.** #238, over every rebuilt view, on
   screen.
 
 The order follows dependency and then value: tokens before anything reads them, the shell before

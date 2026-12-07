@@ -56,7 +56,7 @@ jobs:
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
-              README.md|docs/ROADMAP.md|GuildBankLedger.toc) feature_files+=("$f") ;;
+              README.md|GuildBankLedger.toc) feature_files+=("$f") ;;
               src/*.lua|src/**/*.lua) feature_files+=("$f") ;;
               UI/*.lua|UI/**/*.lua) feature_files+=("$f") ;;
             esac
