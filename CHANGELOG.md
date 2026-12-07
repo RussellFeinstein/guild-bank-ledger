@@ -5,6 +5,11 @@ All notable changes to GuildBankLedger will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.43.5] - 2026-12-07
+
+### Changed
+- Updated the game version the addon declares to WoW 12.1.7 (Interface 120107), up from 12.1.5.
+
 ## [0.43.4] - 2026-10-21
 
 ### Fixed
