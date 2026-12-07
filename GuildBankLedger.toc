@@ -1,8 +1,8 @@
-## Interface: 120105
+## Interface: 120107
 ## Title: GuildBankLedger
 ## Notes: Persistent guild bank transaction logging with guild-wide sync and consumption tracking
 ## Author: RussellFeinstein
-## Version: 0.43.4
+## Version: 0.43.5
 ## SavedVariables: GuildBankLedgerDB, GuildBankLedgerAuditDB
 ## OptionalDeps: Ace3, LibDBIcon-1.0, LibDataBroker-1.1, LibDeflate, Auctionator
 ## X-Category: Guild

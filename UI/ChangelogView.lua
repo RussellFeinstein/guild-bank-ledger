@@ -29,6 +29,12 @@ local SECTION_COLORS = {
 ------------------------------------------------------------------------
 
 GBL.CHANGELOG_DATA = {
+    -- v0.43.5
+    {"0.43.5", "2026-12-07", {
+        Changed = {
+            "Updated the game version the addon declares to WoW 12.1.7 (Interface 120107), up from 12.1.5.",
+        },
+    }},
     -- v0.43.4
     {"0.43.4", "2026-10-21", {
         Fixed = {
