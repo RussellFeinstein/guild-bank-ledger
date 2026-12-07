@@ -209,9 +209,9 @@ end
 --- Truncate a single channel, or all when channel is nil.
 function GBL:ClearLog(channel)
     -- The count cleanup's budget notice lives on the ledger channel, so
-    -- clearing that channel starts its budget again (src/Core.lua).
-    if (channel == nil or channel == "ledger") and self.ResetCleanupLineBudget then
-        self:ResetCleanupLineBudget()
+    -- clearing that channel means the notice is owed again (src/Core.lua).
+    if (channel == nil or channel == "ledger") and self.ForgetCleanupBudgetNotice then
+        self:ForgetCleanupBudgetNotice()
     end
     if channel == nil then
         for ch in pairs(CHANNELS) do

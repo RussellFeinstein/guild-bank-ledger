@@ -43,8 +43,9 @@ local MAX_AUDIT_SESSIONS = 10
 -- INFO lines. system holds the slot scan and a restock run (about 13 lines
 -- a purchase); ledger one line per bank log read that changed something,
 -- plus the count cleanup's lines: every pass a login, a bank visit or
--- /gbl cleanup makes, and at most 121 lines a session for the passes
--- after receives (GBL.CLEANUP_LINE_BUDGET in src/Core.lua).
+-- /gbl cleanup makes, and for the passes after receives 120 lines and a
+-- notice until the capture is next cleared (GBL.CLEANUP_LINE_BUDGET in
+-- src/Core.lua).
 -- A session saved before the ledger channel existed (#85) has no ledger
 -- list, and readers treat it as empty.
 local ENTRY_CAPS = { sync = 1000, sort = 1500, system = 300, ledger = 300 }
@@ -180,8 +181,8 @@ function GBL:ClearAuditCapture()
         GuildBankLedgerAuditDB.sessions = {}
     end
     self._auditSession = nil
-    -- The count cleanup's budget notice went with the capture, so its
-    -- budget starts again (src/Core.lua).
+    -- The count cleanup's line budget protects the capture, so an empty
+    -- capture starts it again (src/Core.lua).
     if self.ResetCleanupLineBudget then self:ResetCleanupLineBudget() end
 end
 

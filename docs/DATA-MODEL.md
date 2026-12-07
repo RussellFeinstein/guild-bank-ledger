@@ -404,12 +404,13 @@ this client scanned one to two hours after their own timestamps.
 
 A login, a bank visit and `/gbl cleanup` are each one pass a person caused, and they are always
 listed. The pass after a receive can repeat with nobody acting, when a peer keeps resending a bucket,
-so it alone is budgeted: 120 lines of every kind in a session. Such a line set is written whole when
-it fits what is left. When only its summary fits, the summary keeps its totals and says
-`detail=capped`. The line that spends the 120 is followed by one `Count cleanup budget:` line, and
-from there no pass after a receive is listed, while its total still goes to the sync channel
-(`Post-sync cleanup`). Clearing the ledger log or the capture starts the budget again. The format is
-in the header above `CleanupWithEventCounts`.
+so it alone is budgeted: 120 lines of every kind. Such a line set is written whole when it fits what
+is left. When only its summary fits, the summary keeps its totals and says `detail=capped`. The line
+that spends the 120 is followed by one `Count cleanup budget:` line, and from there no pass after a
+receive is listed, while its total still goes to the sync channel (`Post-sync cleanup`). The budget
+is there for the capture, so it starts again only when the capture is cleared (`/gbl audit clear`) or
+at the next login. Clearing the ledger log leaves it spent, and the next pass to go unlisted writes
+the notice into the fresh log. The format is in the header above `CleanupWithEventCounts`.
 
 `limit` is printed as stored. A read counts entries, so its counts are whole numbers. The receive
 keeps any number a peer sends as a count, and the trim keeps the whole part of one that is not a whole

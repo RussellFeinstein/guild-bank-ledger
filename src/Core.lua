@@ -3244,29 +3244,37 @@ GBL.CLEANUP_ORIGINS = { "login", "scan", "sync", "manual" }
 --- How many trimmed clusters one line set names, largest removal first.
 GBL.CLEANUP_NAMED_CLUSTERS = 10
 
---- The callers whose passes are always listed and charged nothing: each is
---- one pass a person caused, by logging in, visiting the bank or typing
---- /gbl cleanup. Every other pass is budgeted below. That is the pass after
---- a receive, which repeats with nobody acting when a peer keeps resending
---- a bucket (#366), and a caller that names no origin.
-local CLEANUP_ALWAYS_LISTED = { login = true, scan = true, manual = true }
+--- The callers whose passes are held to the budget below. The pass after a
+--- receive is the one that repeats with nobody acting, when a peer keeps
+--- resending a bucket (#366). Every other pass is one a person caused, by
+--- logging in, visiting the bank, typing /gbl cleanup or calling the
+--- function by hand, and is always listed and charged nothing. An origin
+--- added later that can repeat on its own belongs here, and needs a total
+--- of its own on another channel as this one has in FinishReceiving.
+local CLEANUP_BUDGETED = { sync = true }
 
---- How many lines the budgeted passes may write in one session, of every
---- kind: summaries, clusters, the line for the rest and the warning. A
---- line set is written whole when it fits what is left. When only its
+--- How many lines a budgeted pass may write in the life of one capture, of
+--- every kind: summaries, clusters, the line for the rest and the warning.
+--- A line set is written whole when it fits what is left. When only its
 --- summary fits, the summary says detail=capped. The line that spends the
---- budget is followed by one that says so, and from there no budgeted
---- pass is listed, while FinishReceiving goes on writing each one's total
---- to the sync channel. So receives add at most 121 lines to the
+--- budget is followed by one that says so, and from there no budgeted pass
+--- is listed, while FinishReceiving goes on writing each one's total to
+--- the sync channel. So receives add 120 lines and that notice to the
 --- capture's 300 on the ledger channel however often a client trims, and
 --- the login pass, written first, is not evicted by them.
 GBL.CLEANUP_LINE_BUDGET = 120
 
---- Start the budget again. For the two clears that take the notice with
---- them, the ledger log's and the capture's: a fresh log that lists no
---- pass and does not say why reads as a cleanup that removed nothing.
+--- The capture was cleared: the budget protects it, so it starts again.
 function GBL:ResetCleanupLineBudget()
     self._cleanupLinesUsed = nil
+    self._cleanupBudgetSaid = nil
+end
+
+--- The ledger log was cleared. The capture kept its lines, so the count
+--- stands; what went with the log is the line that says the budget is
+--- spent, and the next pass to go unlisted writes it again.
+function GBL:ForgetCleanupBudgetNotice()
+    self._cleanupBudgetSaid = nil
 end
 
 local CLEANUP_LIST_NAMES = { transactions = "items", moneyTransactions = "money" }
@@ -3348,32 +3356,39 @@ local function cleanupClusterLine(self, entry, removed)
         .. " player=" .. cleanupFreeText(record.player)
 end
 
---- Write one of the cleanup's lines, and charge it to the session's budget
---- when its pass is a budgeted one. Charged after the write, so a line
---- that raised cost nothing and a set that stopped partway is charged for
---- what reached the log. The line that spends the budget is followed by
---- the one that says so, once a session with no flag to keep: the count
---- passes the budget one line at a time, and a budgeted pass writes
---- nothing once it is spent. That line goes out under its own pcall,
---- because the set before it was written, and a raise here would have a
---- described pass reported as one nobody could describe.
+--- Say that the budget is spent, unless the ledger log already holds the
+--- line. Under its own pcall: it follows a set that was written, and a
+--- raise here would have that pass reported as one nobody could describe.
+--- A write that fails leaves the flag down, so the next pass to go
+--- unlisted tries again, as it does after the ledger log is cleared.
+local function cleanupBudgetNotice(self)
+    if self._cleanupBudgetSaid then return end
+    self._cleanupBudgetSaid = pcall(self.LedgerInfo, self, "Count cleanup budget: "
+        .. self.CLEANUP_LINE_BUDGET
+        .. " lines spent, passes after a receive are not listed from here"
+        .. " (their totals stay on the sync channel)")
+end
+
+--- Write one of the cleanup's lines, and charge it to the budget when its
+--- pass is a budgeted one. Charged after the write, so a line that raised
+--- cost nothing and a set that stopped partway is charged for what reached
+--- the log. The line that spends the budget is followed by the notice.
 local function cleanupWrite(self, write, text, budgeted)
     write(self, text)
     if not budgeted then return end
     local used = (self._cleanupLinesUsed or 0) + 1
     self._cleanupLinesUsed = used
-    if used == self.CLEANUP_LINE_BUDGET then
-        pcall(self.LedgerInfo, self, "Count cleanup budget: " .. used
-            .. " lines spent, passes after a receive are not listed from here"
-            .. " (their totals stay on the sync channel)")
-    end
+    if used >= self.CLEANUP_LINE_BUDGET then cleanupBudgetNotice(self) end
 end
 
 local function writeCleanupLines(self, on, budgeted, guildName, storageKey, removed, trimmed)
     local left = math.huge
     if budgeted then
         left = self.CLEANUP_LINE_BUDGET - (self._cleanupLinesUsed or 0)
-        if left <= 0 then return end
+        if left <= 0 then
+            cleanupBudgetNotice(self)
+            return
+        end
     end
 
     -- Largest removal first, ties in the order the pass met them.
@@ -3422,12 +3437,12 @@ end
 --- a budgeted set is written only when it fits, so nothing in it raises
 --- once the budget is spent.
 local function logCleanupPass(self, origin, guildName, storageKey, removed, trimmed)
-    local on, budgeted = "unknown", true
+    local on, budgeted = "unknown", false
     local ok, err = pcall(function()
         for _, name in ipairs(self.CLEANUP_ORIGINS) do
             if name == origin then on = name end
         end
-        budgeted = not CLEANUP_ALWAYS_LISTED[on]
+        budgeted = CLEANUP_BUDGETED[on] == true
         writeCleanupLines(self, on, budgeted, guildName, storageKey, removed, trimmed)
     end)
     if not ok then
