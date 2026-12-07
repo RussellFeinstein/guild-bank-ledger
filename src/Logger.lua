@@ -44,7 +44,7 @@ for _, ch in ipairs(CHANNEL_ORDER) do CHANNELS[ch] = true end
 -- read that stores something writes a line, up to 157 a day measured, and
 -- system's capture is the budget a restock run is kept inside (#199). The
 -- count cleanup writes there too (step 1 of #366), with the passes after
--- receives held to a budget of 120 lines a session.
+-- receives held to 120 lines until the capture is next cleared.
 local CAPS     = { sync = 2000, sort = 3000, system = 500, ledger = 500 }
 local LEVELS   = { DEBUG = true, INFO = true, WARN = true, ERROR = true }
 

@@ -403,7 +403,8 @@ stored it (`lag:`). A removed side reading `scan:30,sync:0,lag:1..2` is the roll
 this client scanned one to two hours after their own timestamps.
 
 A login, a bank visit and `/gbl cleanup` are each one pass a person caused, and they are always
-listed. The pass after a receive can repeat with nobody acting, when a peer keeps resending a bucket,
+listed, as is a call made by hand with no origin (`on=unknown`), which nothing shipped makes. The pass
+after a receive can repeat with nobody acting, when a peer keeps resending a bucket,
 so it alone is budgeted: 120 lines of every kind. Such a line set is written whole when it fits what
 is left. When only its summary fits, the summary keeps its totals and says `detail=capped`. The line
 that spends the 120 is followed by one `Count cleanup budget:` line, and from there no pass after a

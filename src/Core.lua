@@ -3259,9 +3259,10 @@ local CLEANUP_BUDGETED = { sync = true }
 --- summary fits, the summary says detail=capped. The line that spends the
 --- budget is followed by one that says so, and from there no budgeted pass
 --- is listed, while FinishReceiving goes on writing each one's total to
---- the sync channel. So receives add 120 lines and that notice to the
---- capture's 300 on the ledger channel however often a client trims, and
---- the login pass, written first, is not evicted by them.
+--- the sync channel. So receives add 120 lines to the capture's 300 on
+--- the ledger channel however often a client trims, plus that notice,
+--- which is written once more after each clear of the ledger log, and the
+--- login pass, written first, is not evicted by them.
 GBL.CLEANUP_LINE_BUDGET = 120
 
 --- The capture was cleared: the budget protects it, so it starts again.

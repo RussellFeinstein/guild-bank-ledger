@@ -21,9 +21,10 @@
 -- player name can hold a space. Everything before it is key=value with
 -- no space inside a value.
 --
--- A login, a bank visit and /gbl cleanup are always listed. The pass after
--- a receive is held to GBL.CLEANUP_LINE_BUDGET lines a session, of every
--- kind, and then one `Count cleanup budget:` line says so.
+-- A pass a person causes is always listed: a login, a bank visit,
+-- /gbl cleanup, a call by hand. The pass after a receive is held to
+-- GBL.CLEANUP_LINE_BUDGET lines of every kind until the capture is next
+-- cleared, and then a `Count cleanup budget:` line says so.
 --
 -- Every assertion here reads the log after the call returns. The line is
 -- written under pcall, so an assertion made from inside a stub would be
@@ -92,12 +93,6 @@ describe("Count cleanup lines (#366 step 1)", function()
         return s ~= nil and s:find(needle, 1, true) ~= nil
     end
 
-    --- Whether `text` holds `fn` as a whole identifier, so that
-    --- MigrateDeduplicateRecords does not count as DeduplicateRecords.
-    local function names(text, fn)
-        return text:find("%f[%w_]" .. fn .. "%f[^%w_]") ~= nil
-    end
-
     local ENTRY_POINTS = { "DeduplicateRecords", "CleanupWithEventCounts" }
 
     --- What one line of shipped source says about the cleanup's two entry
@@ -126,7 +121,9 @@ describe("Count cleanup lines (#366 step 1)", function()
             if stop then code, bare = code:sub(stop + 1), bare:sub(stop + 1) end
         end
 
-        -- Every mention has to be a call one of the two forms can read.
+        -- Every mention has to be a call one of the two forms can read. The
+        -- frontiers count a whole identifier only, so
+        -- MigrateDeduplicateRecords is not a mention of DeduplicateRecords.
         local mentions, calls = 0, {}
         for _, fn in ipairs(ENTRY_POINTS) do
             for _ in bare:gmatch("%f[%w_]" .. fn .. "%f[^%w_]") do mentions = mentions + 1 end
@@ -638,7 +635,7 @@ describe("Count cleanup lines (#366 step 1)", function()
     end)
 
     describe("how many clusters a pass names", function()
-        it("ships naming ten clusters, inside a session budget of 120 lines", function()
+        it("ships naming ten clusters, and 120 lines for the passes after receives", function()
             assert.equals(10, GBL.CLEANUP_NAMED_CLUSTERS)
             assert.equals(120, GBL.CLEANUP_LINE_BUDGET)
         end)
