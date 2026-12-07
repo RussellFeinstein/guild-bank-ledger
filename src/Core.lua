@@ -2134,7 +2134,7 @@ function GBL:OnBankOpened()
                         -- StoreBatchRecords during scanning, so
                         -- CleanupWithEventCounts now has fresh API ground
                         -- truth to detect duplicates from prior sync.
-                        local removed = self:DeduplicateRecords(guildData)
+                        local removed = self:DeduplicateRecords(guildData, "scan")
                         if removed > 0 then
                             self:SystemInfo("Post-scan cleanup: removed "
                                 .. removed .. " duplicate record(s)")
@@ -3115,11 +3115,13 @@ end
 -- session on the system channel. Only the OnEnable caller walks every guild,
 -- so it is the only one that can present such a guild at all.
 -- @param guildData table Guild data from AceDB
+-- @param origin string|nil The caller, one of GBL.CLEANUP_ORIGINS
+-- @param guildName string|nil The guild, from the caller that walks them all
 -- @return number Number of duplicate records removed
-function GBL:DeduplicateRecords(guildData)
+function GBL:DeduplicateRecords(guildData, origin, guildName)
     if not guildData then return 0 end
 
-    return self:CleanupWithEventCounts(guildData)
+    return self:CleanupWithEventCounts(guildData, origin, guildName)
 end
 
 --- Run the early dedup pass for every guild, one guild at a time.
@@ -3143,7 +3145,7 @@ function GBL:DeduplicateAllGuilds()
         -- needs no type test: a non-table entry is truthy, passes
         -- DeduplicateRecords' nil guard, and raises inside the pass, where the
         -- pcall answers it like any other bad guild.
-        local ok, err = pcall(self.DeduplicateRecords, self, guildData)
+        local ok, err = pcall(self.DeduplicateRecords, self, guildData, "login", name)
         if ok then
             self._dedupFailed[name] = nil
         else
@@ -3200,6 +3202,178 @@ function GBL:EventCountWindow()
     return -radius, radius
 end
 
+------------------------------------------------------------------------
+-- The count cleanup's ledger lines (step 1 of #366)
+--
+-- A pass that removes records says so on the ledger channel, once per
+-- storage array, as soon as that array is written back:
+--
+--   Count cleanup: on=<origin> list=<items|money> removed=N clusters=N
+--       named=N [detail=capped] [guild=<name>]
+--   Count cleanup cluster: type=.. item=.. count=.. tab=.. size=N limit=N
+--       removed=N slots=A..B kept=scan:N,sync:N,lag:A..B
+--       gone=scan:N,sync:N,lag:A..B player=<name>
+--   Count cleanup more: clusters=N removed=N
+--
+-- A cluster is described by the fields its key is built from, as the key
+-- has them (a missing count or tab is 0, a money key has an amount and no
+-- item), and never by the key itself, which is joined with pipes. `limit`
+-- is the event count the cluster was trimmed to and `slots` the hour slots
+-- the pass looked around. `kept` and `gone` split each side into records
+-- scanned here and records received (a record with no scanner label is in
+-- neither), with `lag` the whole hours between a record's timestamp and
+-- when this client stored it, `?` where that cannot be read. The one
+-- free-text field of a line is its last.
+------------------------------------------------------------------------
+
+--- The callers the count cleanup can name. Every production call site
+--- passes one of these as a literal, and spec/cleanup_log_spec.lua reads
+--- the shipped sources to hold them to it; anything else reads on=unknown.
+GBL.CLEANUP_ORIGINS = { "login", "scan", "sync", "manual" }
+
+--- How many trimmed clusters one line set names, largest removal first.
+GBL.CLEANUP_NAMED_CLUSTERS = 10
+
+--- How many cluster and remainder lines one session may write. A line set
+--- writes its detail only when all of it fits what is left, and says
+--- detail=capped when it does not, so a client trimming after every
+--- receive cannot push the bank log reads out of the 300-line capture.
+GBL.CLEANUP_DETAIL_BUDGET = 120
+
+local CLEANUP_LIST_NAMES = { transactions = "items", moneyTransactions = "money" }
+
+--- A value for a key=value field: no space, no pipe, never empty.
+local function cleanupToken(value)
+    if value == nil then return "?" end
+    local text = tostring(value):gsub("[%s%c]", "_"):gsub("|", "_")
+    if text == "" then return "?" end
+    return text
+end
+
+--- A value for a line's last field, which may hold spaces. A pipe would
+--- read as an escape in chat and a line break would split the line.
+local function cleanupFreeText(value)
+    if value == nil then return "?" end
+    local text = tostring(value):gsub("%c", " "):gsub("|", "/")
+    if text == "" then return "?" end
+    return text
+end
+
+--- One side of a trimmed cluster, records first..last of it.
+local function cleanupSide(self, cluster, first, last)
+    local scanned, received = 0, 0
+    local low, high, unread
+    for i = first, last do
+        local record = cluster[i]
+        local by = record.scannedBy
+        if type(by) == "string" then
+            if by:sub(1, 5) == "sync:" then
+                received = received + 1
+            else
+                scanned = scanned + 1
+            end
+        end
+        if self:IsValidTimestamp(record.timestamp) and type(record.scanTime) == "number" then
+            local hours = math.floor((record.scanTime - record.timestamp) / 3600)
+            if not low or hours < low then low = hours end
+            if not high or hours > high then high = hours end
+        else
+            unread = true
+        end
+    end
+    local lag = (low and (low .. ".." .. high) or "") .. (unread and "?" or "")
+    return "scan:" .. scanned .. ",sync:" .. received .. ",lag:" .. lag
+end
+
+--- The line for one trimmed cluster. The trim sorted it by scan time, so
+--- its first `limit` records are the ones kept.
+local function cleanupClusterLine(self, entry, removed)
+    local cluster, limit = entry.cluster, entry.limit
+    local record = cluster[1]
+    local key
+    if record.itemID then
+        key = "type=" .. cleanupToken(record.type)
+            .. " item=" .. cleanupToken(record.itemID)
+            .. " count=" .. cleanupToken(record.count or 0)
+            .. " tab=" .. cleanupToken(record.tab or 0)
+    else
+        key = "type=" .. cleanupToken(record.type)
+            .. " amount=" .. cleanupToken(record.amount or 0)
+    end
+    local low, high
+    for slot in pairs(entry.slots) do
+        if not low or slot < low then low = slot end
+        if not high or slot > high then high = slot end
+    end
+    return "Count cleanup cluster: " .. key
+        .. " size=" .. #cluster
+        .. " limit=" .. limit
+        .. " removed=" .. removed
+        .. " slots=" .. low .. ".." .. high
+        .. " kept=" .. cleanupSide(self, cluster, 1, limit)
+        .. " gone=" .. cleanupSide(self, cluster, limit + 1, #cluster)
+        .. " player=" .. cleanupFreeText(record.player)
+end
+
+local function writeCleanupLines(self, origin, guildName, storageKey, removed, trimmed)
+    local on = "unknown"
+    for _, name in ipairs(self.CLEANUP_ORIGINS) do
+        if name == origin then on = name end
+    end
+
+    -- Largest removal first, ties in the order the pass met them.
+    local order = {}
+    for i, entry in ipairs(trimmed) do
+        order[i] = { seq = i, entry = entry, removed = #entry.cluster - entry.limit }
+    end
+    table.sort(order, function(a, b)
+        if a.removed ~= b.removed then return a.removed > b.removed end
+        return a.seq < b.seq
+    end)
+
+    local named = math.min(#order, self.CLEANUP_NAMED_CLUSTERS)
+    local detail = named + (#order > named and 1 or 0)
+    local used = self._cleanupDetailUsed or 0
+    local fits = detail <= self.CLEANUP_DETAIL_BUDGET - used
+    if not fits then named = 0 end
+
+    local summary = "Count cleanup: on=" .. on
+        .. " list=" .. CLEANUP_LIST_NAMES[storageKey]
+        .. " removed=" .. removed
+        .. " clusters=" .. #order
+        .. " named=" .. named
+    if not fits then summary = summary .. " detail=capped" end
+    if guildName ~= nil then
+        summary = summary .. " guild=" .. cleanupFreeText(guildName)
+    end
+    self:LedgerInfo(summary)
+    if not fits then return end
+
+    for i = 1, named do
+        self:LedgerInfo(cleanupClusterLine(self, order[i].entry, order[i].removed))
+    end
+    if #order > named then
+        local rest = 0
+        for i = named + 1, #order do rest = rest + order[i].removed end
+        self:LedgerInfo("Count cleanup more: clusters=" .. (#order - named)
+            .. " removed=" .. rest)
+    end
+    self._cleanupDetailUsed = used + detail
+end
+
+--- Describe one array's removals, and never raise: a pass that has already
+--- moved an array has to reach its id rebuild whatever the line does.
+local function logCleanupPass(self, origin, guildName, storageKey, removed, trimmed)
+    local ok, err = pcall(writeCleanupLines, self, origin, guildName,
+        storageKey, removed, trimmed)
+    if not ok then
+        pcall(self.LedgerWarn, self,
+            "Count cleanup failed to describe a pass: on=%s list=%s removed=%s: %s",
+            cleanupToken(origin), tostring(CLEANUP_LIST_NAMES[storageKey]),
+            tostring(removed), cleanupFreeText(err))
+    end
+end
+
 --- Remove excess records using persisted eventCounts as ground truth.
 -- Groups records by prefix, clusters by timestamp proximity, then trims each
 -- cluster to the max known eventCount for its baseHash, across the window
@@ -3207,9 +3381,12 @@ end
 -- Safe default: clusters with no eventCount data are never trimmed.
 -- An array it removes nothing from is left exactly as it was, position for
 -- position (#342): the serve's bucket walk reads these arrays across frames.
+-- An array it removes from gets its lines on the ledger channel, above.
 -- @param guildData table Guild data from AceDB
+-- @param origin string|nil The caller, one of GBL.CLEANUP_ORIGINS
+-- @param guildName string|nil The guild, for the caller that walks them all
 -- @return number Total records removed
-function GBL:CleanupWithEventCounts(guildData)
+function GBL:CleanupWithEventCounts(guildData, origin, guildName)
     if not guildData or not guildData.eventCounts
         or not next(guildData.eventCounts) then
         return 0
@@ -3225,6 +3402,9 @@ function GBL:CleanupWithEventCounts(guildData)
         local records = guildData[storageKey]
         if records and #records > 0 then
             local removedBefore = totalRemoved
+            -- What the ledger lines are written from. Only references go in,
+            -- so collecting them cannot raise where the trim would not.
+            local trimmed = {}
             -- Group by prefix (slot-independent)
             local groups = {}
             local groupOrder = {}
@@ -3300,6 +3480,10 @@ function GBL:CleanupWithEventCounts(guildData)
                                 surviving[#surviving + 1] = cluster[i]
                             end
                             totalRemoved = totalRemoved + (#cluster - maxKnownCount)
+                            trimmed[#trimmed + 1] = {
+                                cluster = cluster, limit = maxKnownCount,
+                                slots = slotsChecked,
+                            }
                         end
                     end
                 end
@@ -3315,10 +3499,17 @@ function GBL:CleanupWithEventCounts(guildData)
             -- pass: the next array's prefixes and the id rebuild below can
             -- raise on a corrupt record (#263), and the array has moved
             -- whether or not the pass gets that far.
+            --
+            -- The ledger lines are written here for the same reason, and
+            -- their removed= is the array's own change in length rather
+            -- than the trim's arithmetic.
             if totalRemoved > removedBefore then
+                local lengthBefore = #records
                 for i = #records, 1, -1 do records[i] = nil end
                 for i, rec in ipairs(surviving) do records[i] = rec end
                 self:ResetHashCache()
+                logCleanupPass(self, origin, guildName, storageKey,
+                    lengthBefore - #records, trimmed)
             end
         end
     end
@@ -3413,7 +3604,7 @@ function GBL:RunCleanup()
         return
     end
 
-    local totalRemoved = self:DeduplicateRecords(guildData)
+    local totalRemoved = self:DeduplicateRecords(guildData, "manual")
 
     if totalRemoved > 0 then
         self:Print(format("Cleanup: removed %d duplicate record%s (%d item tx, %d money tx remain).",
