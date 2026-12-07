@@ -275,6 +275,22 @@ describe("Count cleanup lines (#366 step 1)", function()
             assert.is_true(has(line, "gone=scan:0,sync:0,"), line)
             assert.equals(" player=?", line:sub(-#" player=?"), line)
         end)
+
+        -- An empty value would leave `type= item=..`, which no longer splits
+        -- into key=value fields.
+        it("reads an empty field as a question mark, so no field is ever empty", function()
+            for i = 1, 3 do
+                guildData.transactions[i] = itemRecord({ at = i * 10, type = "", player = "" })
+            end
+            setCount(guildData, guildData.transactions[1], 1)
+
+            GBL:CleanupWithEventCounts(guildData, "login", "")
+
+            local summary, line = summaries()[1], clusters()[1]
+            assert.equals(" guild=?", summary:sub(-#" guild=?"), summary)
+            assert.is_true(has(line, "type=? item=272195 "), line)
+            assert.equals(" player=?", line:sub(-#" player=?"), line)
+        end)
     end)
 
     describe("kept= and gone=", function()
@@ -651,10 +667,12 @@ describe("Count cleanup lines (#366 step 1)", function()
 
     describe("what a line may hold", function()
         it("holds no pipe, and no space or line break inside any field but the last", function()
+            -- \1 is a control character that is not whitespace: a field has to
+            -- lose those too, or the line check below passes on spaces alone.
             for i = 1, 3 do
                 guildData.transactions[i] = itemRecord({
                     at = i * 10,
-                    type = "odd type|x",
+                    type = "odd type|x\1y",
                     player = "Odd|Name Here\nAnd There",
                 })
             end
@@ -682,7 +700,7 @@ describe("Count cleanup lines (#366 step 1)", function()
             end
             assert.equals("Pipe/Guild Name", fixedFields(lines[1], "guild"))
             assert.equals("Odd/Name Here And There", fixedFields(lines[2], "player"))
-            assert.is_true(has(lines[2], "type=odd_type_x "), lines[2])
+            assert.is_true(has(lines[2], "type=odd_type_x_y "), lines[2])
         end)
     end)
 
@@ -711,6 +729,23 @@ describe("Count cleanup lines (#366 step 1)", function()
             assert.is_true(has(warned[1], "list=items"), warned[1])
             assert.is_true(has(warned[1], "removed=2"), warned[1])
             assert.is_true(has(warned[1], "the log is on fire"), warned[1])
+        end)
+
+        -- A logger that raises once raises twice: the warning goes through
+        -- the same writer as the line it stands in for.
+        it("leaves the pass as it was when the warning cannot be written either", function()
+            surplusItems(guildData, 272195, 3, 1)
+            local info, warn = GBL.LedgerInfo, GBL.LedgerWarn
+            GBL.LedgerInfo = function() error("the log is on fire") end
+            GBL.LedgerWarn = function() error("so is the warning") end
+
+            local ok, removed = pcall(GBL.CleanupWithEventCounts, GBL, guildData, "manual")
+
+            GBL.LedgerInfo, GBL.LedgerWarn = info, warn
+            assert.is_true(ok, tostring(removed))
+            assert.equals(2, removed)
+            assert.equals(1, #guildData.transactions)
+            assert.is_string(guildData.transactions[1].id)
         end)
 
         it("spends none of the budget on a set it did not write", function()
