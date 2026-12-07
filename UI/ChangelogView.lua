@@ -29,6 +29,12 @@ local SECTION_COLORS = {
 ------------------------------------------------------------------------
 
 GBL.CHANGELOG_DATA = {
+    -- v0.43.6
+    {"0.43.6", "2026-12-07", {
+        Added = {
+            "/gbl ledgerlog now shows what the duplicate cleanup removed. The cleanup runs when you log in, after the bank log is read, after a sync and from /gbl cleanup. Whenever it removes records, the ledger log names the groups of identical entries it trimmed, largest first: what they were, how many it kept and how many it removed, and whether the removed copies were read from the bank on this client or received from a guildmate. Until now a cleanup said at most how many records it removed, and the one at login said nothing. Cleanups that follow a sync are listed up to 120 lines a session, after which one line says so and their totals stay in the sync log. What the cleanup keeps and removes is unchanged.",
+        },
+    }},
     -- v0.43.5
     {"0.43.5", "2026-12-07", {
         Changed = {
