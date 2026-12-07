@@ -402,11 +402,14 @@ received (`scan:`, `sync:`) with the whole hours between a record's timestamp an
 stored it (`lag:`). A removed side reading `scan:30,sync:0,lag:1..2` is the rollover of #371: records
 this client scanned one to two hours after their own timestamps.
 
-A session writes at most 120 of these lines, of every kind. A line set is written whole when it fits
-what is left. When only its summary fits, the summary keeps its totals and says `detail=capped`. Once
-the 120 are spent one more line says so, and no later pass in that session is listed; the totals the
-system and sync channels already carried (`Post-scan cleanup`, `Post-sync cleanup`) go on being
-written. The format is in the header above `CleanupWithEventCounts`.
+A login, a bank visit and `/gbl cleanup` are each one pass a person caused, and they are always
+listed. The pass after a receive can repeat with nobody acting, when a peer keeps resending a bucket,
+so it alone is budgeted: 120 lines of every kind in a session. Such a line set is written whole when
+it fits what is left. When only its summary fits, the summary keeps its totals and says
+`detail=capped`. The line that spends the 120 is followed by one `Count cleanup budget:` line, and
+from there no pass after a receive is listed, while its total still goes to the sync channel
+(`Post-sync cleanup`). Clearing the ledger log or the capture starts the budget again. The format is
+in the header above `CleanupWithEventCounts`.
 
 `limit` is printed as stored. A read counts entries, so its counts are whole numbers. The receive
 keeps any number a peer sends as a count, and the trim keeps the whole part of one that is not a whole

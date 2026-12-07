@@ -64,7 +64,7 @@ Settings sync to all guild members automatically.
 - `/gbl synclog` — Pop up the sync session log
 - `/gbl sortlog` — Pop up the sort session log
 - `/gbl systemlog`: Pop up the system session log (Restock purchases, bank scans)
-- `/gbl ledgerlog`: Pop up what each guild bank log read recorded, any entry it could not record, and what each duplicate cleanup removed
+- `/gbl ledgerlog`: Pop up what each guild bank log read recorded, any entry it could not record, and what the duplicate cleanup removed
 - `/gbl logs`: Pop up the master log (every log, interleaved by timestamp)
 - `/gbl audit on|off|status|clear` — Manage persistent log capture for troubleshooting (on by default; nothing is sent anywhere)
 - `/gbl help` — Show all commands

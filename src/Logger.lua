@@ -43,8 +43,8 @@ for _, ch in ipairs(CHANNEL_ORDER) do CHANNELS[ch] = true end
 -- ledger gets its own channel rather than sharing system (#85): a bank log
 -- read that stores something writes a line, up to 157 a day measured, and
 -- system's capture is the budget a restock run is kept inside (#199). The
--- count cleanup writes there too, inside its own budget of 120 lines a
--- session (step 1 of #366).
+-- count cleanup writes there too (step 1 of #366), with the passes after
+-- receives held to a budget of 120 lines a session.
 local CAPS     = { sync = 2000, sort = 3000, system = 500, ledger = 500 }
 local LEVELS   = { DEBUG = true, INFO = true, WARN = true, ERROR = true }
 
@@ -208,6 +208,11 @@ end
 
 --- Truncate a single channel, or all when channel is nil.
 function GBL:ClearLog(channel)
+    -- The count cleanup's budget notice lives on the ledger channel, so
+    -- clearing that channel starts its budget again (src/Core.lua).
+    if (channel == nil or channel == "ledger") and self.ResetCleanupLineBudget then
+        self:ResetCleanupLineBudget()
+    end
     if channel == nil then
         for ch in pairs(CHANNELS) do
             entries[ch] = {}

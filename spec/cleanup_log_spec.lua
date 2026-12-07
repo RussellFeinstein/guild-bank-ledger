@@ -21,8 +21,9 @@
 -- player name can hold a space. Everything before it is key=value with
 -- no space inside a value.
 --
--- A session writes at most GBL.CLEANUP_LINE_BUDGET of these lines, of every
--- kind, then says once that the budget is spent and lists no later pass.
+-- A login, a bank visit and /gbl cleanup are always listed. The pass after
+-- a receive is held to GBL.CLEANUP_LINE_BUDGET lines a session, of every
+-- kind, and then one `Count cleanup budget:` line says so.
 --
 -- Every assertion here reads the log after the call returns. The line is
 -- written under pcall, so an assertion made from inside a stub would be
