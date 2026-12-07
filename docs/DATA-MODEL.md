@@ -396,12 +396,21 @@ storage array:
 - one `Count cleanup more:` line counting the clusters past the tenth.
 
 A cluster line gives the fields its key is built from, its `size`, the count it was trimmed to
-(`limit`), the hour slots the pass looked around, and for the kept and the removed records how many
-were scanned here or received (`scan:`, `sync:`) with the whole hours between a record's timestamp and
-when this client stored it (`lag:`). A removed side reading `scan:30,sync:0,lag:1..2` is the rollover
-of #371: records this client scanned one to two hours after their own timestamps. A session writes at
-most 120 cluster and remainder lines. Past that a line set keeps its totals and says `detail=capped`.
-The format is in the header above `CleanupWithEventCounts`.
+(`limit`), the hour slots its records sit in (`slots`; the count comes from a key in one of those
+slots or one slot either side), and for the kept and the removed records how many were scanned here or
+received (`scan:`, `sync:`) with the whole hours between a record's timestamp and when this client
+stored it (`lag:`). A removed side reading `scan:30,sync:0,lag:1..2` is the rollover of #371: records
+this client scanned one to two hours after their own timestamps.
+
+A session writes at most 120 of these lines, of every kind. A line set is written whole when it fits
+what is left. When only its summary fits, the summary keeps its totals and says `detail=capped`. Once
+the 120 are spent one more line says so, and no later pass in that session is listed; the totals the
+system and sync channels already carried (`Post-scan cleanup`, `Post-sync cleanup`) go on being
+written. The format is in the header above `CleanupWithEventCounts`.
+
+`limit` is printed as stored. A read counts entries, so its counts are whole numbers. The receive
+keeps any number a peer sends as a count, and the trim keeps the whole part of one that is not a whole
+number, so a line reading `limit=1.5` shows a count no read produced.
 
 ### One identity namespace, two arrays
 

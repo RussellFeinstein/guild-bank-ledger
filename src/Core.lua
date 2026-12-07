@@ -3083,7 +3083,7 @@ function GBL:PrintHelp()
     self:Print("  /gbl synclog     - Show the sync-channel session log")
     self:Print("  /gbl sortlog     - Show the sort-channel session log")
     self:Print("  /gbl systemlog   - Show the system-channel session log (restock, scans)")
-    self:Print("  /gbl ledgerlog   - Show what each guild bank log read recorded")
+    self:Print("  /gbl ledgerlog   - Show what each bank log read recorded and each cleanup removed")
     self:Print("  /gbl logs        - Show the master log (every channel, by time)")
     self:Print("  /gbl logs dump [N]                       - Dump last N master entries to chat")
     self:Print("  /gbl logs clear sync||sort||system||ledger||all     - Truncate channel(s)")
@@ -3218,12 +3218,15 @@ end
 -- A cluster is described by the fields its key is built from, as the key
 -- has them (a missing count or tab is 0, a money key has an amount and no
 -- item), and never by the key itself, which is joined with pipes. `limit`
--- is the event count the cluster was trimmed to and `slots` the hour slots
--- the pass looked around. `kept` and `gone` split each side into records
--- scanned here and records received (a record with no scanner label is in
--- neither), with `lag` the whole hours between a record's timestamp and
--- when this client stored it, `?` where that cannot be read. The one
--- free-text field of a line is its last.
+-- is the event count the cluster was trimmed to, printed as stored: the
+-- trim keeps the whole part of a count that is not a whole number, and
+-- `removed` is what that left out. `slots` are the hour slots the
+-- cluster's records sit in. The count comes from a key in one of those
+-- slots or one slot either side (GBL:EventCountWindow). `kept` and `gone`
+-- split each side into records scanned here and records received (a
+-- record with no scanner label is in neither), with `lag` the whole hours
+-- between a record's timestamp and when this client stored it, `?` where
+-- that cannot be read. The one free-text field of a line is its last.
 ------------------------------------------------------------------------
 
 --- The callers the count cleanup can name. Every production call site
@@ -3234,11 +3237,14 @@ GBL.CLEANUP_ORIGINS = { "login", "scan", "sync", "manual" }
 --- How many trimmed clusters one line set names, largest removal first.
 GBL.CLEANUP_NAMED_CLUSTERS = 10
 
---- How many cluster and remainder lines one session may write. A line set
---- writes its detail only when all of it fits what is left, and says
---- detail=capped when it does not, so a client trimming after every
---- receive cannot push the bank log reads out of the 300-line capture.
-GBL.CLEANUP_DETAIL_BUDGET = 120
+--- How many lines of every kind the cleanup may write in one session:
+--- summaries, clusters, the line for the rest and the warning. A line set
+--- is written whole when it fits what is left. When only its summary fits,
+--- the summary says detail=capped. Once the budget is spent one more line
+--- says so, and no later pass is listed. So the cleanup takes at most 121
+--- of the capture's 300 ledger lines however often a client trims, and
+--- the login pass, written first, is not evicted by the passes after it.
+GBL.CLEANUP_LINE_BUDGET = 120
 
 local CLEANUP_LIST_NAMES = { transactions = "items", moneyTransactions = "money" }
 
@@ -3282,13 +3288,17 @@ local function cleanupSide(self, cluster, first, last)
         end
     end
     local lag = (low and (low .. ".." .. high) or "") .. (unread and "?" or "")
+    -- A side with no record in it has no lag to read either.
+    if lag == "" then lag = "?" end
     return "scan:" .. scanned .. ",sync:" .. received .. ",lag:" .. lag
 end
 
---- The line for one trimmed cluster. The trim sorted it by scan time, so
---- its first `limit` records are the ones kept.
+--- The line for one trimmed cluster. The trim sorted it by scan time and
+--- kept its first records with `for i = 1, limit`, which is the whole part
+--- of a count that is not a whole number.
 local function cleanupClusterLine(self, entry, removed)
     local cluster, limit = entry.cluster, entry.limit
+    local kept = math.floor(limit)
     local record = cluster[1]
     local key
     if record.itemID then
@@ -3310,12 +3320,30 @@ local function cleanupClusterLine(self, entry, removed)
         .. " limit=" .. limit
         .. " removed=" .. removed
         .. " slots=" .. low .. ".." .. high
-        .. " kept=" .. cleanupSide(self, cluster, 1, limit)
-        .. " gone=" .. cleanupSide(self, cluster, limit + 1, #cluster)
+        .. " kept=" .. cleanupSide(self, cluster, 1, kept)
+        .. " gone=" .. cleanupSide(self, cluster, kept + 1, #cluster)
         .. " player=" .. cleanupFreeText(record.player)
 end
 
+--- Write one of the cleanup's lines and charge it to the session's budget.
+--- Charged after the write, so a line that raised cost nothing and a set
+--- that stopped partway is charged for what reached the log. The line
+--- that spends the budget is followed, once, by the one that says so.
+local function cleanupWrite(self, write, text)
+    write(self, text)
+    local used = (self._cleanupLinesUsed or 0) + 1
+    self._cleanupLinesUsed = used
+    if used >= self.CLEANUP_LINE_BUDGET and not self._cleanupBudgetSaid then
+        self._cleanupBudgetSaid = true
+        self:LedgerInfo("Count cleanup: line budget of " .. self.CLEANUP_LINE_BUDGET
+            .. " spent, later passes this session are not listed")
+    end
+end
+
 local function writeCleanupLines(self, origin, guildName, storageKey, removed, trimmed)
+    local left = self.CLEANUP_LINE_BUDGET - (self._cleanupLinesUsed or 0)
+    if left <= 0 then return end
+
     local on = "unknown"
     for _, name in ipairs(self.CLEANUP_ORIGINS) do
         if name == origin then on = name end
@@ -3324,7 +3352,8 @@ local function writeCleanupLines(self, origin, guildName, storageKey, removed, t
     -- Largest removal first, ties in the order the pass met them.
     local order = {}
     for i, entry in ipairs(trimmed) do
-        order[i] = { seq = i, entry = entry, removed = #entry.cluster - entry.limit }
+        order[i] = { seq = i, entry = entry,
+            removed = #entry.cluster - math.floor(entry.limit) }
     end
     table.sort(order, function(a, b)
         if a.removed ~= b.removed then return a.removed > b.removed end
@@ -3332,9 +3361,7 @@ local function writeCleanupLines(self, origin, guildName, storageKey, removed, t
     end)
 
     local named = math.min(#order, self.CLEANUP_NAMED_CLUSTERS)
-    local detail = named + (#order > named and 1 or 0)
-    local used = self._cleanupDetailUsed or 0
-    local fits = detail <= self.CLEANUP_DETAIL_BUDGET - used
+    local fits = 1 + named + (#order > named and 1 or 0) <= left
     if not fits then named = 0 end
 
     local summary = "Count cleanup: on=" .. on
@@ -3346,31 +3373,37 @@ local function writeCleanupLines(self, origin, guildName, storageKey, removed, t
     if guildName ~= nil then
         summary = summary .. " guild=" .. cleanupFreeText(guildName)
     end
-    self:LedgerInfo(summary)
+    cleanupWrite(self, self.LedgerInfo, summary)
     if not fits then return end
 
     for i = 1, named do
-        self:LedgerInfo(cleanupClusterLine(self, order[i].entry, order[i].removed))
+        cleanupWrite(self, self.LedgerInfo,
+            cleanupClusterLine(self, order[i].entry, order[i].removed))
     end
     if #order > named then
         local rest = 0
         for i = named + 1, #order do rest = rest + order[i].removed end
-        self:LedgerInfo("Count cleanup more: clusters=" .. (#order - named)
-            .. " removed=" .. rest)
+        cleanupWrite(self, self.LedgerInfo, "Count cleanup more: clusters="
+            .. (#order - named) .. " removed=" .. rest)
     end
-    self._cleanupDetailUsed = used + detail
 end
 
 --- Describe one array's removals, and never raise: a pass that has already
---- moved an array has to reach its id rebuild whatever the line does.
+--- moved an array has to reach its id rebuild whatever the line does. The
+--- warning is built inside the pcall as well, and is a line like any other
+--- to the budget. It needs no budget check of its own: a set is written
+--- only when it fits, so nothing in it can raise after the budget is spent
+--- except the line that says so, and the warning then stands in for that.
 local function logCleanupPass(self, origin, guildName, storageKey, removed, trimmed)
     local ok, err = pcall(writeCleanupLines, self, origin, guildName,
         storageKey, removed, trimmed)
     if not ok then
-        pcall(self.LedgerWarn, self,
-            "Count cleanup failed to describe a pass: on=%s list=%s removed=%s: %s",
-            cleanupToken(origin), tostring(CLEANUP_LIST_NAMES[storageKey]),
-            tostring(removed), cleanupFreeText(err))
+        pcall(function()
+            cleanupWrite(self, self.LedgerWarn,
+                "Count cleanup failed to describe a pass: on=" .. cleanupToken(origin)
+                .. " list=" .. tostring(CLEANUP_LIST_NAMES[storageKey])
+                .. " removed=" .. tostring(removed) .. ": " .. cleanupFreeText(err))
+        end)
     end
 end
 

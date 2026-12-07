@@ -41,7 +41,9 @@ local AUDIT_DB_SCHEMA = 1
 local MAX_AUDIT_SESSIONS = 10
 -- sort gets the largest cap because one sort run emits hundreds of per-op
 -- INFO lines. system holds the slot scan and a restock run (about 13 lines
--- a purchase); ledger one line per bank log read that changed something.
+-- a purchase); ledger one line per bank log read that changed something,
+-- plus the count cleanup's lines, at most 121 a session by its own budget
+-- (GBL.CLEANUP_LINE_BUDGET in src/Core.lua).
 -- A session saved before the ledger channel existed (#85) has no ledger
 -- list, and readers treat it as empty.
 local ENTRY_CAPS = { sync = 1000, sort = 1500, system = 300, ledger = 300 }

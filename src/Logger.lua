@@ -42,7 +42,9 @@ for _, ch in ipairs(CHANNEL_ORDER) do CHANNELS[ch] = true end
 -- "open sort log" pop-up is meant to hold a full run without evicting its start.
 -- ledger gets its own channel rather than sharing system (#85): a bank log
 -- read that stores something writes a line, up to 157 a day measured, and
--- system's capture is the budget a restock run is kept inside (#199).
+-- system's capture is the budget a restock run is kept inside (#199). The
+-- count cleanup writes there too, inside its own budget of 120 lines a
+-- session (step 1 of #366).
 local CAPS     = { sync = 2000, sort = 3000, system = 500, ledger = 500 }
 local LEVELS   = { DEBUG = true, INFO = true, WARN = true, ERROR = true }
 
