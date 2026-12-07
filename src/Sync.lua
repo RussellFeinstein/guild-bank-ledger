@@ -4397,7 +4397,7 @@ function GBL:FinishReceiving(sender, completed)
 
     -- Post-sync cleanup: trim excess records using merged eventCounts
     if guildData then
-        local cleanupRemoved = self:CleanupWithEventCounts(guildData)
+        local cleanupRemoved = self:CleanupWithEventCounts(guildData, "sync")
         if cleanupRemoved > 0 then
             totalStored = math.max(0, totalStored - cleanupRemoved)
             self:AddAuditEntry("Post-sync cleanup: removed " .. cleanupRemoved

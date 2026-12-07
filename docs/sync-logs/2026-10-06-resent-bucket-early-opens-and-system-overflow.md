@@ -57,15 +57,17 @@ Session 9 reads `dropped system:847`. Of the 300 lines kept, 248 are `Restock AH
 
 Added on 2026-11-30, after a code review of the convergence path on `main` at `3cd3d8e` (what a serve selects, what a receive stores, what the cleanup removes) and a run of the real `CleanupWithEventCounts` over copies of the two saved stores, in memory. Nothing here was read from the receiving side: neither peer's store or log is available.
 
+**Corrected 2026-12-07.** The first version of this section said at least 15 of the 58 removed records were moves that happened. That came from setting a count of ops against a count of records, without reading the records. The measurement on #366 of 2026-12-07 read them: all 58 were this client's own re-reads, stored one or more hours after their entries first appeared (#371), and none was the only record of an event. What the hour lost is in what the store kept, 25 records for the 40 moves of the largest cluster and 22 of the sort's 104 prefixes short. Point 5, the paragraph under it and the first line of "What is not settled" are corrected in place.
+
 ### Why the one bucket was sent three times
 
 1. **Each session sent the newest bucket alone.** `capped: 405 bucket(s) deferred` is the session cap doing its work. The tranche line reads `1 in last tranche, 0 unchanged (demoted)`: this client was at the bank, the bucket grew between sessions (384, 392, 393 records), so it never counted as unchanged and went first again.
 2. **The receiver stored part of it and its cleanup removed about as much.** That is section 1's reading of the two receipts.
 3. **The sender was offering records its own counts do not allow.** Run over the store saved at 23:23 UTC that night, the real cleanup removes 58 records, 45 of them from the six-hour bucket starting 18:00 UTC, which is the bucket being sent. Run over the store saved the next day it removes none.
 4. **Those 58 did go, at the next login.** The record totals of the two saves close exactly: 19,687 less 58, plus the 200 stored at the session 10 open, less the 126 its cleanup removed, plus the 3 its later reads stored, is 19,706. Neither login pass writes a line, so the arithmetic is the only trace.
-5. **The counts are too small for a busy hour.** An event count is the most identical entries one read of a log has shown (`StoreBatchRecords` in `src/Dedup.lua`), kept as a high-water mark, and a log shows 25 entries. The largest cluster the cleanup trims is 55 records of one move prefix inside one hour, against a count of 25. The sort log for that hour has 40 splits of that item from that tab. So at least 15 of the 30 records removed from that cluster were moves that happened, and up to 15 may be copies a rescan stored again.
+5. **The counts are too small for a busy hour.** An event count is the most identical entries one read of a log has shown (`StoreBatchRecords` in `src/Dedup.lua`), kept as a high-water mark, and a log shows 25 entries. The largest cluster the cleanup trims is 55 records of one move prefix inside one hour, against a count of 25. The sort log for that hour has 40 splits of that item from that tab. The store keeps 25 records for those 40 moves. The 30 it removed were copies scanned one and two hours later (#371), not records of the missing 15.
 
-So the loop in section 1 has a sender half and a receiver half. The sender holds more records in a cluster than any count allows, some of them real. Every receiver's cleanup removes them on arrival, the bucket never matches, and while the sender stays at the bank nothing older than that bucket is sent.
+So the loop in section 1 has a sender half and a receiver half. The sender holds more records in a cluster than any count allows, copies its own rescans stored again. Every receiver's cleanup removes them on arrival, the bucket never matches, and while the sender stays at the bank nothing older than that bucket is sent.
 
 ### The review's ten findings against these lines and this store
 
@@ -84,7 +86,7 @@ So the loop in section 1 has a sender half and a receiver half. The sender holds
 
 ### What is not settled
 
-- How many of the 58 were real events. The one cluster checked against the sort log has at least 15.
+- Settled 2026-12-07: none of the 58 was the only record of an event. Still open is whether the 22 short prefixes lost their records to a cleanup earlier that evening or never had them stored. The saved stores hold the end state only.
 - Whether Flameus's cleanup removed the same records the sender's own would. Its store is not here.
 - Why Eltherin-Area52's advertised count rose by 98 against a receipt of 302 stored.
 - Whether finding 1's alternation happens in play. A third complete session to one peer, with the first bucket unchanged, would show it.

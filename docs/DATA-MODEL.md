@@ -63,7 +63,7 @@ Thirteen keys reach disk:
 | `transactions` | Array of item transaction records (section 4) |
 | `moneyTransactions` | Array of money transaction records (section 4) |
 | `seenTxHashes` | `[full record id] = timestamp`. Dedup membership set (section 5). `GBL:MarkSeen` (`src/Dedup.lua`) stores the record's timestamp as the value, or the current server time when that timestamp is invalid |
-| `eventCounts` | `[prefix .. hourSlot] = {count, asOf}`. Dedup ground truth (section 5) |
+| `eventCounts` | `[prefix .. hourSlot] = {count, asOf}`. What the cleanup trims to (section 5): the most one log read showed, not a total |
 | `playerStats` | `[player] = {totalWithdrawCount, totalDepositCount, moneyWithdrawn, moneyDeposited, firstSeen, lastSeen}` |
 | `playerRealms` | `[bareName] = realm`, or `false` when the bare name is ambiguous in the roster |
 | `knownPeers` | `[canonical peer key] = {version, minSyncVersion, txCount, lastSeen}`. Written by `GBL:UpdatePeer` (`src/Sync.lua`) on every HELLO it handles. `InitSync` drops expired entries and re-keys the rest to canonical names, `ConsolidatePeerKeys` re-keys them again after a roster update, and two migrations in `src/Core.lua` re-key it too, merging colliding entries by `lastSeen` (`MigrateNormalizePeerNames` and `MigrateRecoverPeerRealms`) |
@@ -361,6 +361,61 @@ known; all eight are from April.
 count near any of them, which `CleanupWithEventCounts` keeps whole. Counts began on 2026-04-15, so
 the duplicates stored before then are this case. After #332's repair the file holds 81 such money
 records, all from April and about 1.12M gold counted twice, and about 670 item records. Issue #346.
+
+### What a count is, and what the cleanup does with it
+
+`StoreBatchRecords` (`src/Dedup.lua`) writes `eventCounts[prefix .. hourSlot]` as the number of
+identical entries one read of one tab's log held, and keeps the largest value any read has given. A
+log shows 25 entries. So a count says at least that many events happened under the key. It cannot say
+no more did.
+
+`CleanupWithEventCounts` (`src/Core.lua`) reads it as the total. It chains records of one prefix less
+than an hour apart into a cluster, takes the largest count within one hour slot either side, and
+removes every record past it, keeping the oldest by `scanTime`. It runs at login for every guild,
+after the bank-open read, after every sync receive and on `/gbl cleanup`.
+
+Measured on 2026-12-07 against the file saved 2026-10-06, read-only. The working is on #366.
+
+- **The count is low in a busy hour, well short of 25.** In one hour of sorting, 22 of the 104 record
+  prefixes the sort touched hold fewer records than the sort issued moves, 59 to 77 events short.
+  Each of the 22 holds exactly its count, and only one of those counts is 25. Other entries pass
+  through the same 25-entry log, so identical entries leave it before the next arrive.
+- **The records in a cluster are not one per event either.** An entry is stored again when its age
+  rolls over an hour (#371), and a move between two tabs is stored once from each tab's log (#372).
+  The 58 records the next login removed were all of the first kind.
+
+**Verdict: open, issue #366, after #371 and #372.** The defect is in the read, which produces both the
+count and the records. No rule for the cleanup is chosen.
+
+**What a pass writes when it removes records** (step 1 of #366), on the ledger channel and once per
+storage array:
+
+- one `Count cleanup:` line with the caller (`on=login`, `scan`, `sync` or `manual`), the array, how
+  many records left it and how many clusters were trimmed;
+- up to ten `Count cleanup cluster:` lines, largest removal first;
+- one `Count cleanup more:` line counting the clusters past the tenth.
+
+A cluster line gives the fields its key is built from, its `size`, the count it was trimmed to
+(`limit`), the hour slots its records sit in (`slots`; the count comes from a key in one of those
+slots or one slot either side), and for the kept and the removed records how many were scanned here or
+received (`scan:`, `sync:`) with the whole hours between a record's timestamp and when this client
+stored it (`lag:`). A removed side reading `scan:30,sync:0,lag:1..2` is the rollover of #371: records
+this client scanned one to two hours after their own timestamps.
+
+A login, a bank visit and `/gbl cleanup` are each one pass a person caused, and they are always
+listed, as is a call made by hand with no origin (`on=unknown`), which nothing shipped makes. The pass
+after a receive can repeat with nobody acting, when a peer keeps resending a bucket,
+so it alone is budgeted: 120 lines of every kind. Such a line set is written whole when it fits what
+is left. When only its summary fits, the summary keeps its totals and says `detail=capped`. The line
+that spends the 120 is followed by one `Count cleanup budget:` line, and from there no pass after a
+receive is listed, while its total still goes to the sync channel (`Post-sync cleanup`). The budget
+is there for the capture, so it starts again only when the capture is cleared (`/gbl audit clear`) or
+at the next login. Clearing the ledger log leaves it spent, and the next pass to go unlisted writes
+the notice into the fresh log. The format is in the header above `CleanupWithEventCounts`.
+
+`limit` is printed as stored. A read counts entries, so its counts are whole numbers. The receive
+keeps any number a peer sends as a count, and the trim keeps the whole part of one that is not a whole
+number, so a line reading `limit=1.5` shows a count no read produced.
 
 ### One identity namespace, two arrays
 
@@ -896,6 +951,7 @@ All under the **Data model integrity** milestone.
 | 5 | A bare name from the bank log is looked up in the roster before the local realm, so a same-named member elsewhere can take it | #350 |
 | 5 | 450 `eventCounts` keys name a prefix no stored record carries | explained (#333): peers' counts whose records never followed, for want of a pull (#345) |
 | 5 | Same-hour duplicates with no count are never trimmed | #346 |
+| 5 | An event count is the most identical entries one log read showed, and the cleanup trims to it as a total | #366, after #371 (an entry stored again at an hour rollover) and #372 (a move stored from both tabs' logs) |
 | 5 | Sync intake does not normalize the money `type` | closed in v0.37.0 (#68): rejected by the enum check |
 | 7 | Nothing stops the `schemaVersion` default being raised | closed in #76 |
 | 7 | `DeduplicateRecords` cannot restore the version it borrows, and raises on a nil | closed in #263 |
