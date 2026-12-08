@@ -195,4 +195,4 @@ Recorded as available options, not current practice. The caveat that matters: ch
 
 ## Version
 
-Current: 0.43.6 (see `VERSION` file)
+Current: 0.43.7 (see `VERSION` file)

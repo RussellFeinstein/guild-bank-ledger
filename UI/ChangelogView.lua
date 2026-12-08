@@ -29,6 +29,12 @@ local SECTION_COLORS = {
 ------------------------------------------------------------------------
 
 GBL.CHANGELOG_DATA = {
+    -- v0.43.7
+    {"0.43.7", "2026-12-07", {
+        Added = {
+            "/gbl ledgerlog gains a temporary line for each guild bank visit that says what the bank's own log did while the window was open: whether each tab's log kept its order from one read to the next, and whether items moved between two tabs showed up in both tabs' logs. A few detail lines show two reads side by side as letters, with no player or item names. Nothing about what is recorded changes. The lines are there to settle how a fix for miscounted duplicates should work, and they will be removed with that fix.",
+        },
+    }},
     -- v0.43.6
     {"0.43.6", "2026-12-07", {
         Added = {
