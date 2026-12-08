@@ -4,7 +4,7 @@
 ------------------------------------------------------------------------
 
 local ADDON_NAME = "GuildBankLedger"
-local VERSION = "0.43.6"
+local VERSION = "0.43.7"
 local DEV_BUILD = nil  -- MUST be nil on main; set to a string (e.g. "sync") on dev branches
 
 local GBL = LibStub("AceAddon-3.0"):NewAddon(ADDON_NAME,
@@ -89,7 +89,7 @@ local defaults = {
                     },
                 },
                 -- teams: reserved for the planned Teams feature (raid team
-                -- assignment, docs/ROADMAP.md). Nothing writes it yet. Do not repurpose.
+                -- assignment, listed on #382). Nothing writes it yet. Do not repurpose.
                 teams = {},
                 altLinks = {},
                 -- stockAlerts: reserved for the planned low-stock alerts feature
@@ -2187,6 +2187,10 @@ function GBL:OnBankClosed()
     -- Clear session-local batch caches so next bank open starts fresh
     self._lastTabBatchCounts = {}
     self._lastMoneyBatchCounts = nil
+    -- TEMPORARY (step 2 of #366): the read probe writes its line for the
+    -- visit (src/ReadProbe.lua). Guarded and protected: it must not stop
+    -- the close.
+    if self._ReadProbeOnBankClosed then pcall(self._ReadProbeOnBankClosed, self) end
     self:SendMessage("GBL_BANK_CLOSED")
 
     if wasScanning then

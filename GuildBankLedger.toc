@@ -2,7 +2,7 @@
 ## Title: GuildBankLedger
 ## Notes: Persistent guild bank transaction logging with guild-wide sync and consumption tracking
 ## Author: RussellFeinstein
-## Version: 0.43.6
+## Version: 0.43.7
 ## SavedVariables: GuildBankLedgerDB, GuildBankLedgerAuditDB
 ## OptionalDeps: Ace3, LibDBIcon-1.0, LibDataBroker-1.1, LibDeflate, Auctionator
 ## X-Category: Guild
@@ -35,6 +35,7 @@ src\Categories.lua
 src\ChatFilters.lua
 src\Dedup.lua
 src\Ledger.lua
+src\ReadProbe.lua
 src\Fingerprint.lua
 src\ItemCache.lua
 src\Sync.lua

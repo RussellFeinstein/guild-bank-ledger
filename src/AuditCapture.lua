@@ -184,6 +184,9 @@ function GBL:ClearAuditCapture()
     -- The count cleanup's line budget protects the capture, so an empty
     -- capture starts it again (src/Core.lua).
     if self.ResetCleanupLineBudget then self:ResetCleanupLineBudget() end
+    -- TEMPORARY (step 2 of #366): so does the read probe's detail budget
+    -- (src/ReadProbe.lua).
+    if self.ResetReadProbeBudget then self:ResetReadProbeBudget() end
 end
 
 ------------------------------------------------------------------------

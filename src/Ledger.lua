@@ -322,10 +322,17 @@ function GBL:ReadTabTransactions(tab, guildData)
     -- An entry with no type or name is never recorded. The client does
     -- return a nil name: Blizzard's own UI shows it as Unknown (#335).
     local skipped = 0
+    -- TEMPORARY (step 2 of #366): every entry as fetched, nameless ones
+    -- included, for src/ReadProbe.lua. Nothing is collected with it off.
+    local entries = self.READ_PROBE_ENABLED and {} or nil
 
     for i = 1, numTx do
         local txType, name, itemLink, count, tab1, tab2, year, month, day, hour =
             GetGuildBankTransaction(tab, i)
+        if entries then
+            entries[i] = { type = txType, name = name, link = itemLink, count = count,
+                tab1 = tab1, tab2 = tab2 }
+        end
 
         if not (txType and name) then
             skipped = skipped + 1
@@ -350,7 +357,8 @@ function GBL:ReadTabTransactions(tab, guildData)
         batch, guildData, "transactions", prevCounts)
 
     self._lastTabBatchCounts[tab] = currentCounts
-    return stored, { read = numTx, new = stored, skipped = skipped, refused = refused or 0 }
+    return stored, { read = numTx, new = stored, skipped = skipped, refused = refused or 0,
+        entries = entries }
 end
 
 --- Read all money transactions from the guild bank money log.
@@ -364,10 +372,15 @@ function GBL:ReadMoneyTransactions(guildData)
     local numTx = GetNumGuildBankMoneyTransactions()
     local batch = {}
     local skipped = 0
+    -- TEMPORARY (step 2 of #366): as in ReadTabTransactions.
+    local entries = self.READ_PROBE_ENABLED and {} or nil
 
     for i = 1, numTx do
         local txType, name, amount, year, month, day, hour =
             GetGuildBankMoneyTransaction(i)
+        if entries then
+            entries[i] = { type = txType, name = name, count = amount }
+        end
 
         if not (txType and name) then
             skipped = skipped + 1
@@ -386,7 +399,8 @@ function GBL:ReadMoneyTransactions(guildData)
         batch, guildData, "moneyTransactions", prevCounts)
 
     self._lastMoneyBatchCounts = currentCounts
-    return stored, { read = numTx, new = stored, skipped = skipped, refused = refused or 0 }
+    return stored, { read = numTx, new = stored, skipped = skipped, refused = refused or 0,
+        entries = entries }
 end
 
 ------------------------------------------------------------------------
@@ -502,6 +516,14 @@ local function safeLogRead(self, kind, via, guildData, summary)
     end
 end
 
+--- TEMPORARY (step 2 of #366): hand the read to src/ReadProbe.lua, after
+-- the read's own line. Guarded on the probe existing and protected here as
+-- well as inside it, for the same reason as the line above.
+local function safeReadProbe(self, kind, guildData, summary)
+    if not (summary and self._ReadProbeOnRead) then return end
+    pcall(self._ReadProbeOnRead, self, kind, guildData, summary)
+end
+
 --- Query all transaction logs and read them when the server responds.
 -- Uses GUILDBANKLOG_UPDATE event with a debounced read.
 -- Each event resets a 0.5s timer so we wait for ALL tab responses
@@ -541,6 +563,7 @@ function GBL:ScanTransactions(callback)
         local ok, totalStored, summary = pcall(self.ReadAllTransactions, self, guildData)
         if ok then
             safeLogRead(self, "open", via, guildData, summary)
+            safeReadProbe(self, "open", guildData, summary)
         else
             self:LedgerError("Bank log read: on=open via=%s failed: %s",
                 via, tostring(totalStored))
@@ -621,6 +644,7 @@ function GBL:RescanTransactionLogs(callback)
         end)
         if ok and summary then
             safeLogRead(self, "rescan", via, freshGuildData, summary)
+            safeReadProbe(self, "rescan", freshGuildData, summary)
         elseif ok then
             -- DEBUG, not the open read's INFO: every bank close ends a
             -- rescan chain this way.
