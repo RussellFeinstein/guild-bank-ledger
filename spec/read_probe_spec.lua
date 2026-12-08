@@ -28,8 +28,11 @@
 -- like it; if that log holds one, or the read cannot be judged, or the
 -- window closes first, the copy is unjudged.
 --
--- What the probe cannot tell is pinned too, in the cases whose titles
--- open "cannot": each says what a person reading the lines must allow for.
+-- What the probe cannot tell is pinned too, most of it in the cases whose
+-- titles open "cannot". The rest: a first read that may be a log the
+-- client had kept ("is unjudged on the read after a log's first read"),
+-- and two like moves ("pairs each copy once, ..." and "is src and then
+-- unjudged when the two logs show it two reads apart").
 --
 -- Fixtures: a deposit carries no tab1, as the client sends it. The shared
 -- Helpers.makeTransaction fills `tab1 = tab or 1`, the default that hid
@@ -910,6 +913,29 @@ describe("Bank log read probe (step 2 of #366)", function()
                 closeBank()
                 assert.equals("paired:0,late:0,src:0,dst:1,other:0,unjudged:0",
                     token(visitLine(), "moves"))
+            end)
+
+            it("is unjudged on the read after a read that did not line up", function()
+                -- Tab 1 reads reordered. The read after it lines up, one
+                -- way only, against a read that had not: what arrived
+                -- since is measured from a log the probe could not place.
+                local reordered = { dep(A, 105, 2), dep(A, 101, 5), dep(C, 106, 1) }
+                setLog(1, { dep(A, 101, 5), dep(A, 105, 2), dep(C, 106, 1) })
+                setLog(2, { dep(B, 102, 3) })
+                openRead()
+                rescan()
+                setLog(1, reordered)
+                rescan()
+                setLog(1, { reordered[1], reordered[2], reordered[3], mv(A, 200, 10, 1, 2) })
+                setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+                rescan()
+                closeBank()
+
+                local line = visitLine()
+                assert.equals("1", token(line, "irregular"))
+                assert.equals("2", token(line, "shifted"))
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:2",
+                    token(line, "moves"))
             end)
 
             it("is unjudged when the other tab's log had no previous read", function()

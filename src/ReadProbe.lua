@@ -65,10 +65,11 @@
 --   * A busy log from a reorder, once more arrived than the limit. That
 --     can happen honestly: a tab that did not answer one read during a
 --     sort, a bank reopened inside the fresh window, a rescan interval
---     set long. The read is counted irregular and its letters are written
---     out. The limit does not grow with the time or the reads between,
---     because twice the limit is more than a log holds and one entry
---     repeated at an end would then read as a shift.
+--     set long. The read is counted irregular, or gap when nothing of the
+--     previous read is left, and its letters are written out while the
+--     detail budget lasts. The limit does not grow with the time or the
+--     reads between, because twice the limit is more than a log holds and
+--     one entry repeated at an end would then read as a shift.
 --   * What a tab returns before it has answered. At a later visit that may
 --     be the log as the client kept it from the visit before, and the read
 --     after then shows everything since as arrived. That is why a move is
