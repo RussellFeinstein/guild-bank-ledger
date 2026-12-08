@@ -22,10 +22,14 @@
 -- One that cannot be a queue step is irregular. A previous read older
 -- than READ_PROBE_FRESH_SECONDS is no baseline at all.
 --
--- A move is judged only in logs that have lined up twice running, each
--- one way only. Its copy is src or dst only when the other log, on the
--- read after, holds nothing like it; if that log holds one, or the read
--- cannot be judged, or the window closes first, the copy is unjudged.
+-- A move is judged only where both logs lined up, one way only, against
+-- the read just before, and that read had lined up in turn. Its copy is
+-- src or dst only when the other log, on the read after, holds nothing
+-- like it; if that log holds one, or the read cannot be judged, or the
+-- window closes first, the copy is unjudged.
+--
+-- What the probe cannot tell is pinned too, in the cases whose titles
+-- open "cannot": each says what a person reading the lines must allow for.
 --
 -- Fixtures: a deposit carries no tab1, as the client sends it. The shared
 -- Helpers.makeTransaction fills `tab1 = tab or 1`, the default that hid
@@ -155,9 +159,8 @@ describe("Bank log read probe (step 2 of #366)", function()
 
     describe("lining one read up against the previous one", function()
         --- @param fullLength number|nil the length a full log has, when known
-        --- @param reads number|nil how many reads ago `old` was taken
-        local function align(old, new, fullLength, reads)
-            return GBL:_AlignLogReads(old, new, fullLength, reads)
+        local function align(old, new, fullLength)
+            return GBL:_AlignLogReads(old, new, fullLength)
         end
 
         --- n distinct entry keys, named from `first`.
@@ -314,18 +317,6 @@ describe("Bank log read probe (step 2 of #366)", function()
             local r = align(old, busy, 25)
             assert.equals("shifted", r.kind)
             assert.equals(limit, r.new)
-        end)
-
-        it("allows as many arrivals again for each read the previous one is old (5)", function()
-            -- A tab that did not answer one read is lined up against the
-            -- read before that, and a sort can have issued 30 moves since.
-            local old = run(1, 25)
-            local two = concat(run(23, 3), run(301, 22))
-            assert.equals("irregular", align(old, two, 25).kind)
-            local r = align(old, two, 25, 2)
-            assert.equals("shifted", r.kind)
-            assert.equals("tail", r.at)
-            assert.equals(22, r.new)
         end)
 
         it("reads either when the reads line up at both ends (6)", function()
@@ -637,10 +628,14 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals("1", token(line, "new"))
         end)
 
-        it("does not call a busy log irregular for the read it missed (13)", function()
-            -- A full log, one read the tab does not answer, and 22 entries
-            -- arrived by the read after: more than one read interval
-            -- brings, and no more than two do.
+        it("cannot tell a busy log from a reorder after a read the tab missed (13)", function()
+            -- A known limit, pinned. A full log, one read the tab does not
+            -- answer, and 22 entries arrived by the read after. That is
+            -- more than one read brings, so the three entries that still
+            -- agree at the end may be a coincidence: letting the limit
+            -- grow with the reads missed let a log that had turned over
+            -- read as a shift. It is counted irregular, and its letters
+            -- are written out for a person to judge.
             local old = {}
             for i = 1, 25 do old[i] = dep(A, 300 + i, 1) end
             setLog(1, old)
@@ -655,10 +650,15 @@ describe("Bank log read probe (step 2 of #366)", function()
 
             local line = visitLine()
             assert.equals("1", token(line, "unanswered"))
-            assert.equals("1", token(line, "shifted"))
-            assert.equals("0", token(line, "irregular"))
-            assert.equals("22", token(line, "new"))
-            assert.equals("0/" .. GBL.READ_PROBE_LINE_BUDGET, token(line, "detail"))
+            assert.equals("0", token(line, "shifted"))
+            assert.equals("1", token(line, "irregular"))
+            assert.equals("0", token(line, "new"))
+            assert.equals("1/" .. GBL.READ_PROBE_LINE_BUDGET, token(line, "detail"))
+            local detail = probeLines(DETAIL)
+            assert.equals(1, #detail)
+            assert.equals("irregular", token(detail[1], "why"))
+            assert.equals("3", token(detail[1], "kept"))
+            assert.equals("22", token(detail[1], "new"))
         end)
 
         describe("a move between two tabs (14)", function()
@@ -880,6 +880,35 @@ describe("Bank log read probe (step 2 of #366)", function()
                 rescan()
                 closeBank()
                 assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:1",
+                    token(visitLine(), "moves"))
+            end)
+
+            it("cannot tell a log the client kept for two reads from a live one", function()
+                -- A known limit, pinned. At a later visit the destination
+                -- tab gives the log it had at the visit before, twice
+                -- running, while the source log has turned over and lost
+                -- its copy of a move made in between. When the tab
+                -- answers, the move reads as arrived in a trusted log with
+                -- no partner anywhere. One read of a kept log is caught
+                -- (the case above). Two cannot be: a log that reads the
+                -- same twice is what a quiet live log looks like.
+                setLog(1, { dep(A, 101, 5) })
+                setLog(2, { dep(B, 102, 3) })
+                openRead()
+                closeBank()
+                MockWoW.serverTime = MockWoW.serverTime + 600
+                reopenBank()
+                setLog(1, { dep(C, 131, 1) })
+                openRead()
+                MockWoW.serverTime = MockWoW.serverTime + 3
+                rescan()
+                MockWoW.serverTime = MockWoW.serverTime + 3
+                setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+                rescan()
+                MockWoW.serverTime = MockWoW.serverTime + 3
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:0,src:0,dst:1,other:0,unjudged:0",
                     token(visitLine(), "moves"))
             end)
 
@@ -1244,7 +1273,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.equals("ACBDA", token(detail[1], "now"))
             end)
 
-            it("cannot be told from a shift in the longest log seen", function()
+            it("cannot tell that reorder from a shift in the longest log seen", function()
                 -- The limit: five entries may be all a log holds, and then
                 -- this is four arrivals pushing four out.
                 setLog(2, was)
