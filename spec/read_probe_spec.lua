@@ -425,6 +425,42 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals("tail:1,head:0,either:0", token(line, "at"))
         end)
 
+        it("lines up an entry with no name as part of the read (11)", function()
+            -- The read loop drops an entry with no name (#335). The probe
+            -- still has to see it, or every entry after it sits one place
+            -- off from where the client has it.
+            local nameless = dep(nil, 102, 3)
+            setLog(1, { dep(A, 101, 5), nameless })
+            openRead()
+            setLog(1, { dep(A, 101, 5), nameless, dep(C, 103, 7) })
+            rescan()
+
+            local detail = probeLines(DETAIL)[1]
+            assert.equals("3", token(detail, "n"))
+            assert.equals("2", token(detail, "prev"))
+            assert.equals("AB", token(detail, "was"))
+            assert.equals("ABC", token(detail, "now"))
+        end)
+
+        it("lines the money log up as it does a tab's (11)", function()
+            Helpers.addMoneyTransactions({
+                Helpers.makeMoneyTransaction("deposit", A, 10000, 0),
+            })
+            openRead()
+            Helpers.addMoneyTransactions({
+                Helpers.makeMoneyTransaction("deposit", A, 10000, 0),
+                Helpers.makeMoneyTransaction("repair", B, 500, 0),
+            })
+            rescan()
+            closeBank()
+
+            local line = visitLine()
+            assert.equals("1", token(line, "logs"))
+            assert.equals("1", token(line, "shifted"))
+            assert.equals("1", token(line, "new"))
+            assert.equals("M", token(probeLines(DETAIL)[1], "log"))
+        end)
+
         it("writes the visit line once and starts the next visit from zero (11)", function()
             setLog(1, { dep(A, 101, 5) })
             openRead()
@@ -626,7 +662,11 @@ describe("Bank log read probe (step 2 of #366)", function()
                 openRead()
                 closeBank()
 
-                assert.equals("1", token(visitLine(), "gap"))
+                local line = visitLine()
+                assert.equals("1", token(line, "gap"))
+                -- new= counts what arrived in shifted logs. A gap's two
+                -- entries are not known to be new.
+                assert.equals("0", token(line, "new"))
                 assert.equals(0, #probeLines(DETAIL))
             end)
 
@@ -637,6 +677,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 closeBank()
 
                 assert.equals("1", token(visitLine(), "gap"))
+                assert.equals("0", token(visitLine(), "new"))
                 local detail = probeLines(DETAIL)
                 assert.equals(1, #detail)
                 assert.equals("gap", token(detail[1], "why"))
@@ -767,6 +808,38 @@ describe("Bank log read probe (step 2 of #366)", function()
                     end
                 end
             end
+        end)
+
+        it("matches entries on type, player, item id, count and tabs, and on nothing else (19)", function()
+            --- The base deposit with some fields changed.
+            local function like(changes)
+                local entry = dep(A, 101, 5)
+                for field, value in pairs(changes) do entry[field] = value end
+                return entry
+            end
+            -- Eight entries, each one field away from the first.
+            local log = {
+                dep(A, 101, 5),
+                like({ count = 6 }),
+                like({ name = B }),
+                like({ type = "withdraw" }),
+                like({ itemLink = item(102) }),
+                mv(A, 101, 5, 1, 2),
+                mv(A, 101, 5, 1, 3),
+                mv(A, 101, 5, 3, 2),
+            }
+            setLog(1, log)
+            openRead()
+            -- Two more that are the first entry again: one whose link text
+            -- differs (the item's name and quality) and one that is older.
+            log[#log + 1] = like({ itemLink = Helpers.makeItemLink(101, "Renamed", 4) })
+            log[#log + 1] = like({ hour = 5 })
+            setLog(1, log)
+            rescan()
+
+            local detail = probeLines(DETAIL)[1]
+            assert.equals("ABCDEFGH", token(detail, "was"))
+            assert.equals("ABCDEFGHAA", token(detail, "now"))
         end)
 
         it("writes a 53rd distinct entry as a question mark (19)", function()

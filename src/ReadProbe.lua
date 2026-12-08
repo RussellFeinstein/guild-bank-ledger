@@ -24,14 +24,17 @@
 --     One per bank visit, written when the window closes, only when a log
 --     did something other than read the same. A person closing the window
 --     writes it, so it is not budgeted. The five kinds add up to logs, and
---     at= adds up to shifted.
+--     at= adds up to shifted. new= counts what arrived in shifted logs
+--     only: the entries of a gap or an irregular read are not known to be
+--     new.
 --
 --   Bank log probe log: on= log= kind= at= n= prev= kept= new= gone= why=
 --       was= now=
 --     A detail line: the two reads as one letter per entry, equal entries
 --     equal letters. Written for the first three shifted logs (why=example,
 --     the check of this probe against raw sequences), for each irregular,
---     and for a gap on a rescan.
+--     and for a gap on a rescan. On a gap or irregular line kept=, new= and
+--     gone= are what the best shift would give, so read the letters.
 --
 --   Bank log probe budget: N detail lines spent, ...
 --     Detail lines repeat with nobody acting, when another member's
