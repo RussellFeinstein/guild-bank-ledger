@@ -36,6 +36,16 @@ describe("Ledger log lines (#85)", function()
         link = Helpers.makeItemLink(12345, "Flask", 1)
     end)
 
+    -- The helper below sees only the read's own lines, so a second producer
+    -- failing on these fixtures (entries with no name, records refused, a
+    -- tab that drops out) would pass unseen. The read probe swallows its own
+    -- errors and writes one line for them (src/ReadProbe.lua): none here.
+    after_each(function()
+        for _, entry in ipairs(GBL:GetLog("ledger")) do
+            assert.is_nil(entry.message:find("Bank log probe error:", 1, true), entry.message)
+        end
+    end)
+
     --- The read's own lines at one level (nil for every level), oldest
     -- first. Selected by prefix, because the ledger channel has other
     -- producers and these cases count and index the read's lines. The one

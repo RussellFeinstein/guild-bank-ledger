@@ -241,11 +241,23 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals("irregular", r.kind)
         end)
 
-        it("reads irregular when a shift fits but more is shared in order (5)", function()
-            -- One entry lines up at the tail, yet three more sit in order
-            -- behind it: more than a shift by four explains.
+        it("reads a shift whose arrivals repeat earlier entries as shifted (5)", function()
+            -- A plain shift by two, where the two arrivals are an A and a
+            -- B like the ones still in the log. The reads share four
+            -- entries in order and only three line up, which is what a
+            -- member repeating the same withdrawals looks like. It is not
+            -- a reorder: the reads line up.
+            local r = align({ "A", "B", "C", "A", "B" }, { "C", "A", "B", "A", "B" })
+            assert.equals("shifted", r.kind)
+            assert.equals(3, r.kept)
+            assert.equals(2, r.new)
+        end)
+
+        it("reads irregular only when the reads share entries and line up nowhere (5)", function()
+            -- The limit of the rule: one entry that lines up at an end is a
+            -- shift, whatever else the reads share.
             local r = align({ "a", "b", "c", "d", "e" }, { "e", "a", "b", "c", "X" })
-            assert.equals("irregular", r.kind)
+            assert.equals("shifted", r.kind)
             assert.equals(1, r.kept)
         end)
 
@@ -290,7 +302,7 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals(1, emptied.gone)
         end)
 
-        it("never counts more new entries than a queue really added (8)", function()
+        it("never counts more arrivals than a queue had, nor reads a queue as a reorder (8)", function()
             -- Park-Miller, so the histories are the same on every machine.
             local seed = 20261207
             local function rnd(n)
@@ -300,7 +312,7 @@ describe("Bank log read probe (step 2 of #366)", function()
 
             local CAP = 25
             local nextId = 0
-            local trials, shifts, repeats = 0, 0, 0
+            local trials, shifts, repeats, busyRepeats = 0, 0, 0, 0
             for trial = 1, 600 do
                 local distinct = (trial % 2 == 0)
                 local atTail = (trial % 4 < 2)
@@ -336,9 +348,17 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.is_true(r.new <= added, label .. ": new=" .. tostring(r.new))
                 trials = trials + 1
 
+                local survivors = nOld - math.max(0, nOld + added - CAP)
+                if survivors < 0 then survivors = 0 end
+                -- A queue that still holds one old entry lines up, whatever
+                -- its arrivals repeat: never a reorder.
+                if survivors >= 1 then
+                    assert.is_true(r.kind == "same" or r.kind == "shifted",
+                        label .. ": kind=" .. tostring(r.kind))
+                    if not distinct and added >= 6 then busyRepeats = busyRepeats + 1 end
+                end
+
                 if distinct and nOld > 0 then
-                    local survivors = nOld - math.max(0, nOld + added - CAP)
-                    if survivors < 0 then survivors = 0 end
                     assert.is_true(r.kind ~= "irregular", label)
                     if added == 0 then
                         assert.equals("same", r.kind, label)
@@ -359,6 +379,9 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals(600, trials)
             assert.is_true(shifts > 100, "distinct shifted histories: " .. shifts)
             assert.is_true(repeats > 100, "histories with repeats: " .. repeats)
+            -- Six or more arrivals that repeat earlier entries is where a
+            -- shift used to read as a reorder.
+            assert.is_true(busyRepeats > 50, "busy histories with repeats: " .. busyRepeats)
         end)
     end)
 
@@ -490,7 +513,7 @@ describe("Bank log read probe (step 2 of #366)", function()
             local line = visitLine()
             assert.equals("1", token(line, "logs"))
             assert.equals("0", token(line, "gap"))
-            assert.equals("paired:0,src:0,dst:0,other:0,unjudged:0", token(line, "moves"))
+            assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:0", token(line, "moves"))
             for _, detail in ipairs(probeLines(DETAIL)) do
                 assert.is_false(has(detail, "log=T2"), detail)
             end
@@ -526,7 +549,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
                 rescan()
                 closeBank()
-                assert.equals("paired:1,src:0,dst:0,other:0,unjudged:0",
+                assert.equals("paired:1,late:0,src:0,dst:0,other:0,unjudged:0",
                     token(visitLine(), "moves"))
             end)
 
@@ -534,7 +557,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
                 rescan()
                 closeBank()
-                assert.equals("paired:0,src:1,dst:0,other:0,unjudged:0",
+                assert.equals("paired:0,late:0,src:1,dst:0,other:0,unjudged:0",
                     token(visitLine(), "moves"))
             end)
 
@@ -542,7 +565,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
                 rescan()
                 closeBank()
-                assert.equals("paired:0,src:0,dst:1,other:0,unjudged:0",
+                assert.equals("paired:0,late:0,src:0,dst:1,other:0,unjudged:0",
                     token(visitLine(), "moves"))
             end)
 
@@ -552,7 +575,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
                 rescan()
                 closeBank()
-                assert.equals("paired:1,src:1,dst:0,other:0,unjudged:0",
+                assert.equals("paired:1,late:0,src:1,dst:0,other:0,unjudged:0",
                     token(visitLine(), "moves"))
             end)
 
@@ -561,7 +584,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(1, { dep(A, 101, 5), mv(A, 201, 4, 1, 1) })
                 rescan()
                 closeBank()
-                assert.equals("paired:0,src:0,dst:0,other:2,unjudged:0",
+                assert.equals("paired:0,late:0,src:0,dst:0,other:2,unjudged:0",
                     token(visitLine(), "moves"))
             end)
 
@@ -571,7 +594,52 @@ describe("Bank log read probe (step 2 of #366)", function()
                 rescan()
                 rescan()
                 closeBank()
-                assert.equals("paired:1,src:0,dst:0,other:0,unjudged:0",
+                assert.equals("paired:1,late:0,src:0,dst:0,other:0,unjudged:0",
+                    token(visitLine(), "moves"))
+            end)
+
+            it("is late when the two logs show it one read apart", function()
+                -- The destination tab answers a read after the source tab
+                -- does, and until then the client gives its previous log.
+                -- Both logs list the move: counted src and then dst, that
+                -- would read as two moves with no partner.
+                setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+                rescan()
+                setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:1,src:0,dst:0,other:0,unjudged:0",
+                    token(visitLine(), "moves"))
+            end)
+
+            it("is late whichever log shows it first", function()
+                setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+                rescan()
+                setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:1,src:0,dst:0,other:0,unjudged:0",
+                    token(visitLine(), "moves"))
+            end)
+
+            it("is src and then dst when the two logs show it two reads apart", function()
+                setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+                rescan()
+                rescan()
+                setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:0,src:1,dst:1,other:0,unjudged:0",
+                    token(visitLine(), "moves"))
+            end)
+
+            it("does not pair a late copy with a different move", function()
+                setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+                rescan()
+                setLog(2, { dep(B, 102, 3), mv(A, 201, 10, 1, 2) })
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:0,src:1,dst:1,other:0,unjudged:0",
                     token(visitLine(), "moves"))
             end)
         end)
@@ -584,7 +652,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(2, { mv(A, 200, 10, 1, 2) })
                 rescan()
                 closeBank()
-                assert.equals("paired:0,src:0,dst:0,other:0,unjudged:1",
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:1",
                     token(visitLine(), "moves"))
             end)
 
@@ -598,7 +666,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 closeBank()
 
                 local line = visitLine()
-                assert.equals("paired:0,src:0,dst:0,other:0,unjudged:1", token(line, "moves"))
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:1", token(line, "moves"))
                 assert.equals("1", token(line, "unanswered"))
             end)
 
@@ -615,7 +683,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 closeBank()
                 -- Both copies are seen and neither can be judged: the two
                 -- previous reads are of different ages.
-                assert.equals("paired:0,src:0,dst:0,other:0,unjudged:2",
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:2",
                     token(visitLine(), "moves"))
             end)
 
@@ -629,16 +697,18 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
                 rescan()
                 closeBank()
-                assert.equals("paired:0,src:0,dst:0,other:0,unjudged:2",
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:2",
                     token(visitLine(), "moves"))
             end)
         end)
 
-        describe("a second bank visit (16)", function()
+        describe("a second bank visit, ten minutes later (16)", function()
             before_each(function()
                 setLog(1, { dep(A, 101, 5), dep(B, 102, 3) })
                 openRead()
                 closeBank()
+                -- Long enough for a whole log to have turned over.
+                MockWoW.serverTime = MockWoW.serverTime + 600
                 reopenBank()
             end)
 
@@ -657,7 +727,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.equals("example", token(detail[1], "why"))
             end)
 
-            it("writes no detail line for a gap at the open read", function()
+            it("writes no detail line for a gap after that long", function()
                 setLog(1, { dep(A, 111, 1), dep(B, 112, 2) })
                 openRead()
                 closeBank()
@@ -670,8 +740,9 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.equals(0, #probeLines(DETAIL))
             end)
 
-            it("writes a detail line for a gap on a rescan", function()
+            it("writes a detail line for a gap between two reads seconds apart", function()
                 openRead()
+                MockWoW.serverTime = MockWoW.serverTime + 3
                 setLog(1, { dep(A, 111, 1), dep(B, 112, 2) })
                 rescan()
                 closeBank()
@@ -684,10 +755,10 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.equals("none", token(detail[1], "at"))
             end)
 
-            it("reads an open read that lines up nowhere as a gap, whatever it shares", function()
+            it("reads a read that lines up nowhere after that long as a gap, whatever it shares", function()
                 -- A whole log can turn over while the window is closed, and
-                -- new entries can repeat old ones. On a rescan three seconds
-                -- later the same pair is a reorder.
+                -- new entries can repeat old ones. Three seconds after a
+                -- read the same pair is a reorder.
                 local shuffled = { dep(C, 121, 1), dep(A, 101, 5), dep(C, 122, 1),
                     dep(B, 102, 3), dep(C, 123, 1) }
                 setLog(1, shuffled)
@@ -700,6 +771,7 @@ describe("Bank log read probe (step 2 of #366)", function()
 
                 reopenBank()
                 openRead()
+                MockWoW.serverTime = MockWoW.serverTime + 3
                 setLog(1, { dep(A, 101, 5), dep(B, 102, 3) })
                 rescan()
                 closeBank()
@@ -707,6 +779,64 @@ describe("Bank log read probe (step 2 of #366)", function()
                 local detail = probeLines(DETAIL)
                 assert.equals(1, #detail)
                 assert.equals("irregular", token(detail[1], "why"))
+            end)
+
+            it("does not call a tab that answers late a gap on a rescan", function()
+                -- At bank open the tab has not answered and reads 0 (#336).
+                -- Three seconds later it answers with a log that turned
+                -- over while the window was closed. That read is the first
+                -- of this visit for the tab, whichever read it arrives on.
+                local turned = { dep(A, 111, 1), dep(B, 112, 2) }
+                setLog(1, {})
+                openRead()
+                MockWoW.serverTime = MockWoW.serverTime + 3
+                setLog(1, turned)
+                rescan()
+                closeBank()
+
+                local line = visitLine()
+                assert.equals("1", token(line, "unanswered"))
+                assert.equals("1", token(line, "gap"))
+                assert.equals(0, #probeLines(DETAIL))
+            end)
+        end)
+
+        describe("a bank reopened within seconds (16)", function()
+            it("is read against the last read as a rescan would be", function()
+                -- What decides is how long ago the log was last read, not
+                -- which kind of read this is: nothing turns a whole log
+                -- over in five seconds.
+                setLog(1, { dep(A, 101, 5), dep(B, 102, 3) })
+                openRead()
+                closeBank()
+                MockWoW.serverTime = MockWoW.serverTime + 5
+                reopenBank()
+                setLog(1, { dep(A, 111, 1), dep(B, 112, 2) })
+                openRead()
+                closeBank()
+
+                local detail = probeLines(DETAIL)
+                assert.equals(1, #detail)
+                assert.equals("gap", token(detail[1], "why"))
+                assert.equals("open", token(detail[1], "on"))
+            end)
+
+            it("stops being that at the limit", function()
+                local limit = GBL.READ_PROBE_FRESH_SECONDS
+                assert.equals(30, limit)
+                setLog(1, { dep(A, 101, 5), dep(B, 102, 3) })
+                openRead()
+                MockWoW.serverTime = MockWoW.serverTime + limit
+                setLog(1, { dep(A, 111, 1), dep(B, 112, 2) })
+                rescan()
+                assert.equals(1, #probeLines(DETAIL), "a read at the limit is still fresh")
+
+                MockWoW.serverTime = MockWoW.serverTime + limit + 1
+                setLog(1, { dep(A, 121, 1), dep(B, 122, 2) })
+                rescan()
+                closeBank()
+                assert.equals(1, #probeLines(DETAIL), "a read past the limit wrote a detail line")
+                assert.equals("2", token(visitLine(), "gap"))
             end)
         end)
 
@@ -750,7 +880,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 probeLines(DETAIL)[1])
             assert.equals("Bank log probe: on=close reads=2 logs=1 same=0 shifted=1 gap=0"
                 .. " irregular=0 unanswered=0 at=tail:1,head:0,either:0 new=1"
-                .. " moves=paired:0,src:0,dst:0,other:0,unjudged:0 detail=1/"
+                .. " moves=paired:0,late:0,src:0,dst:0,other:0,unjudged:0 detail=0/"
                 .. GBL.READ_PROBE_LINE_BUDGET,
                 visitLine())
             assert.equals("INFO", levelOf(DETAIL))
@@ -817,7 +947,14 @@ describe("Bank log read probe (step 2 of #366)", function()
                 for field, value in pairs(changes) do entry[field] = value end
                 return entry
             end
-            -- Eight entries, each one field away from the first.
+            --- A caged battle pet's link: no item id, a species id instead.
+            local function pet(species, name)
+                return "|cff0070dd|Hbattlepet:" .. species
+                    .. ":1:3:158:10:12:0000000000000000|h[" .. name .. "]|h|r"
+            end
+            -- Ten entries, each one field away from the first. The last two
+            -- are two different pets: a link with no item id is matched on
+            -- its own kind and id, or every pet would be one entry.
             local log = {
                 dep(A, 101, 5),
                 like({ count = 6 }),
@@ -827,6 +964,8 @@ describe("Bank log read probe (step 2 of #366)", function()
                 mv(A, 101, 5, 1, 2),
                 mv(A, 101, 5, 1, 3),
                 mv(A, 101, 5, 3, 2),
+                like({ itemLink = pet(868, "Pandaren Water Spirit") }),
+                like({ itemLink = pet(1167, "Emerald Proto-Whelp") }),
             }
             setLog(1, log)
             openRead()
@@ -838,8 +977,27 @@ describe("Bank log read probe (step 2 of #366)", function()
             rescan()
 
             local detail = probeLines(DETAIL)[1]
-            assert.equals("ABCDEFGH", token(detail, "was"))
-            assert.equals("ABCDEFGHAA", token(detail, "now"))
+            assert.equals("ABCDEFGHIJ", token(detail, "was"))
+            assert.equals("ABCDEFGHIJAA", token(detail, "now"))
+        end)
+
+        it("matches a pet on its species and not on its name (19)", function()
+            local function pet(species, name)
+                return "|cff0070dd|Hbattlepet:" .. species
+                    .. ":1:3:158:10:12:0000000000000000|h[" .. name .. "]|h|r"
+            end
+            local first = dep(A, 101, 1)
+            first.itemLink = pet(868, "Pandaren Water Spirit")
+            local again = dep(A, 101, 1)
+            again.itemLink = pet(868, "Renamed Spirit")
+            setLog(1, { first, dep(B, 102, 3) })
+            openRead()
+            setLog(1, { first, dep(B, 102, 3), again })
+            rescan()
+
+            local detail = probeLines(DETAIL)[1]
+            assert.equals("AB", token(detail, "was"))
+            assert.equals("ABA", token(detail, "now"))
         end)
 
         it("writes a 53rd distinct entry as a question mark (19)", function()
@@ -877,30 +1035,39 @@ describe("Bank log read probe (step 2 of #366)", function()
             end
             local line = visitLine()
             assert.equals("4", token(line, "shifted"))
-            assert.equals("3/" .. GBL.READ_PROBE_LINE_BUDGET, token(line, "detail"))
+            -- The examples are not charged to the budget.
+            assert.equals("0/" .. GBL.READ_PROBE_LINE_BUDGET, token(line, "detail"))
         end)
 
         describe("the detail budget", function()
-            local straight, swapped
+            local straight, swapped, isSwapped
 
-            --- Spend the three examples, then `n` rescans that each read
-            -- tab 2 reordered against the read before (swapped on the odd
-            -- ones, straight on the even ones). Returns tab 1's log.
-            local function spend(n)
+            --- Open the bank on a one-entry tab 1 and a four-entry tab 2.
+            -- Returns tab 1's log, to grow.
+            local function open()
                 local log = { dep(A, 101, 5) }
                 setLog(1, log)
                 setLog(2, straight)
+                isSwapped = false
                 openRead()
-                for i = 1, 3 do
-                    log[#log + 1] = dep(B, 300 + i, 1)
-                    setLog(1, log)
-                    rescan()
-                end
-                for i = 1, n do
-                    setLog(2, (i % 2 == 1) and swapped or straight)
-                    rescan()
-                end
                 return log
+            end
+
+            --- `n` rescans that each read tab 2 reordered against the read
+            -- before it. Each is an irregular log.
+            local function reorder(n)
+                for _ = 1, n do
+                    isSwapped = not isSwapped
+                    setLog(2, isSwapped and swapped or straight)
+                    rescan()
+                end
+            end
+
+            --- One more entry in tab 1, read on a rescan: a shifted log.
+            local function grow(log)
+                log[#log + 1] = dep(B, 300 + #log, 1)
+                setLog(1, log)
+                rescan()
             end
 
             before_each(function()
@@ -914,7 +1081,8 @@ describe("Bank log read probe (step 2 of #366)", function()
 
             it("follows the last line it allows with the notice (21)", function()
                 local budget = GBL.READ_PROBE_LINE_BUDGET
-                spend(budget - 3)
+                open()
+                reorder(budget)
 
                 assert.equals(budget, #probeLines(DETAIL))
                 local notice = probeLines(BUDGET)
@@ -930,53 +1098,69 @@ describe("Bank log read probe (step 2 of #366)", function()
 
             it("writes nothing more once spent, and still counts on the visit line (21)", function()
                 local budget = GBL.READ_PROBE_LINE_BUDGET
-                spend(budget - 3 + 2)
+                open()
+                reorder(budget + 2)
                 closeBank()
 
                 assert.equals(budget, #probeLines(DETAIL))
                 assert.equals(1, #probeLines(BUDGET))
                 local line = visitLine()
-                assert.equals(tostring(budget - 3 + 2), token(line, "irregular"))
+                assert.equals(tostring(budget + 2), token(line, "irregular"))
                 assert.equals(budget .. "/" .. budget, token(line, "detail"))
             end)
 
             it("writes no notice while lines are left (21)", function()
-                spend(GBL.READ_PROBE_LINE_BUDGET - 3 - 1)
+                open()
+                reorder(GBL.READ_PROBE_LINE_BUDGET - 1)
                 assert.equals(0, #probeLines(BUDGET))
+            end)
+
+            it("does not charge the examples to it (20)", function()
+                -- The examples are the check of the probe against raw
+                -- sequences, so reorders that spend the budget first must
+                -- not cost them.
+                local budget = GBL.READ_PROBE_LINE_BUDGET
+                local log = open()
+                reorder(budget + 1)
+                for _ = 1, 4 do grow(log) end
+                closeBank()
+
+                local detail = probeLines(DETAIL)
+                assert.equals(budget + 3, #detail)
+                for i = budget + 1, budget + 3 do
+                    assert.equals("example", token(detail[i], "why"))
+                end
+                assert.equals(budget .. "/" .. budget, token(visitLine(), "detail"))
             end)
 
             it("starts again when the capture is cleared, examples included (22)", function()
                 local budget = GBL.READ_PROBE_LINE_BUDGET
-                -- One reorder past the budget: an even count, so tab 2
-                -- ends straight and the tenth reorder wrote no line.
-                local log = spend(budget - 3 + 1)
-                assert.equals(budget, #probeLines(DETAIL))
+                local log = open()
+                for _ = 1, 4 do grow(log) end
+                -- One reorder past the budget, which wrote no line.
+                reorder(budget + 1)
+                assert.equals(budget + 3, #probeLines(DETAIL))
 
                 GBL:ClearAuditCapture()
-                setLog(2, swapped)
-                rescan()
-                log[#log + 1] = dep(B, 501, 1)
-                setLog(1, log)
-                rescan()
+                reorder(1)
+                grow(log)
 
                 local detail = probeLines(DETAIL)
-                assert.equals(budget + 2, #detail)
-                assert.equals("irregular", token(detail[budget + 1], "why"))
-                assert.equals("example", token(detail[budget + 2], "why"))
+                assert.equals(budget + 5, #detail)
+                assert.equals("irregular", token(detail[budget + 4], "why"))
+                assert.equals("example", token(detail[budget + 5], "why"))
                 assert.equals(1, #probeLines(BUDGET))
             end)
 
             it("does not start again when the ledger log is cleared (22)", function()
                 local budget = GBL.READ_PROBE_LINE_BUDGET
-                -- An odd count of reorders, so tab 2 ends swapped.
-                local log = spend(budget - 3)
+                local log = open()
+                for _ = 1, 3 do grow(log) end
+                reorder(budget)
                 GBL:ClearLog("ledger")
 
-                setLog(2, straight)
-                rescan()
-                log[#log + 1] = dep(B, 501, 1)
-                setLog(1, log)
-                rescan()
+                reorder(1)
+                grow(log)
                 closeBank()
 
                 -- Neither a detail line nor the notice again: the visit
@@ -985,7 +1169,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.equals(0, #probeLines(BUDGET))
                 local line = visitLine()
                 assert.equals(budget .. "/" .. budget, token(line, "detail"))
-                assert.equals(tostring(budget - 3 + 1), token(line, "irregular"))
+                assert.equals(tostring(budget + 1), token(line, "irregular"))
                 assert.equals("4", token(line, "shifted"))
             end)
         end)
