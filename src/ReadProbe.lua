@@ -7,20 +7,20 @@
 --   1. Does a tab's log keep its order between two reads, and which end
 --      is newest? (#366's open question: can a read be lined up against
 --      the previous one?)
---   2. Does a move between two tabs show in both tabs' logs in the same
---      read? (#372)
+--   2. Does a move between two tabs show in both tabs' logs? (#372)
 --
 -- The two read loops in src/Ledger.lua hand over the entries they already
 -- fetch, so the probe makes no bank log call of its own. After each read
 -- every log is lined up against its previous read of this session, entry
--- by entry, on type, player, item id, count and tabs. Never on link text,
--- which can change when the client loads the item, and never on age.
+-- by entry, on type, player, what the link names (item:12345, or
+-- battlepet:868 for a link with no item id), count and tabs. Never on link
+-- text, which can change when the client loads the item, and never on age.
 --
--- Three lines on the ledger channel, key=value tokens, no names:
+-- Four lines on the ledger channel, key=value tokens, no names:
 --
 --   Bank log probe: on=close reads= logs= same= shifted= gap= irregular=
 --       unanswered= at=tail:N,head:N,either:N new=
---       moves=paired:N,src:N,dst:N,other:N,unjudged:N detail=N/BUDGET
+--       moves=paired:N,late:N,src:N,dst:N,other:N,unjudged:N detail=N/BUDGET
 --     One per bank visit, written when the window closes, only when a log
 --     did something other than read the same. A person closing the window
 --     writes it, so it is not budgeted. The five kinds add up to logs, and
@@ -31,37 +31,52 @@
 --   Bank log probe log: on= log= kind= at= n= prev= kept= new= gone= why=
 --       was= now=
 --     A detail line: the two reads as one letter per entry, equal entries
---     equal letters. Written for the first three shifted logs (why=example,
---     the check of this probe against raw sequences), for each irregular,
---     and for a gap on a rescan. On a gap or irregular line kept=, new= and
---     gone= are what the best shift would give, so read the letters.
+--     equal letters. why=example for the first three shifted logs, the
+--     check of this probe against raw sequences, which are not charged to
+--     the budget. why=irregular and why=gap for a read that lines up
+--     nowhere within READ_PROBE_FRESH_SECONDS of the read before it: there
+--     kept= is 0, so read the letters.
 --
 --   Bank log probe budget: N detail lines spent, ...
---     Detail lines repeat with nobody acting, when another member's
---     activity moves a log while the window sits open, so they are held to
---     READ_PROBE_LINE_BUDGET. The budget protects one login's 300-line
---     ledger capture and starts again with the capture: at a login, or
---     when the capture is cleared (src/AuditCapture.lua). Clearing the
---     ledger log does not restart it; the visit line's detail= says where
---     it stands.
+--     The irregular and gap lines repeat with nobody acting, when another
+--     member's activity moves a log while the window sits open, so they
+--     are held to READ_PROBE_LINE_BUDGET. The budget protects one login's
+--     300-line ledger capture and starts again with the capture: at a
+--     login, or when the capture is cleared (src/AuditCapture.lua).
+--     Clearing the ledger log does not restart it; the visit line's
+--     detail= says where it stands.
 --
--- Kinds: same (identical), shifted (one read is the other moved along),
--- gap (nothing in common), irregular (the reads share more entries, in
--- order, than any shift explains). An open read that lines up nowhere is
--- a gap whatever it shares: a whole log can turn over while the window is
--- closed.
+--   Bank log probe error: ... (WARN, once a login)
+--     The probe raised. It dropped what it held, so the visit it was in
+--     counts only the reads after it.
+--
+-- Kinds: same (identical), shifted (the reads line up at one end, with
+-- entries arrived at the other), gap (nothing lines up and nothing is
+-- shared), irregular (nothing lines up, yet the reads share entries: a
+-- reorder). A shift whose arrivals repeat earlier entries is a shift. A
+-- read that lines up nowhere long after the read before it is a gap
+-- whatever it shares, since a whole log can turn over in that time, and
+-- writes no detail line. What decides is the time since the log was last
+-- read, not whether this is the open read: a tab that answers late at
+-- bank open (#336) gets its first read of the visit on a rescan.
 --
 -- A move is judged only where both tabs' logs can be trusted: both lined
 -- up this read against the read just before, and each lines up one way
--- only. Otherwise it is unjudged. That keeps a tab that answers late
--- (#336), a stale previous read or a run of identical entries from
--- reading as a move with no partner. paired counts pairs; src, dst, other
--- and unjudged count log entries.
+-- only. Otherwise it is unjudged. That keeps a tab that has not answered,
+-- a stale previous read or a run of identical entries from reading as a
+-- move with no partner. A judged move is paired when both logs show it in
+-- the same read, late when they show it one read apart (one tab answered
+-- a read after the other), and src or dst when the other log has not
+-- shown it by the read after. paired and late count pairs; src, dst,
+-- other and unjudged count log entries.
 --
--- RETIRE with the PR that ships #366's rule: delete this file, its entries
--- in the .toc, spec/helpers.lua and .github/labeler.yml, its spec, and the
--- guarded calls in src/Ledger.lua (two loops, two finishers),
--- src/Core.lua (OnBankClosed) and src/AuditCapture.lua (ClearAuditCapture).
+-- RETIRE with the PR that ships #366's rule. Delete this file and its
+-- spec; its entries in the .toc, spec/helpers.lua and .github/labeler.yml;
+-- in src/Ledger.lua the collection in the two read loops, safeReadProbe
+-- and its two calls; the guarded calls in src/Core.lua (OnBankClosed) and
+-- src/AuditCapture.lua (ClearAuditCapture); the after_each in
+-- spec/ledger_log_spec.lua; the bullet in CLAUDE.md; and the clause in
+-- README.md and docs/CURSEFORGE-DESCRIPTION.md.
 ------------------------------------------------------------------------
 
 local ADDON_NAME = "GuildBankLedger"
@@ -70,14 +85,22 @@ local GBL = LibStub("AceAddon-3.0"):GetAddon(ADDON_NAME)
 --- The switch. Off, the read loops collect nothing and no line is written.
 GBL.READ_PROBE_ENABLED = true
 
---- Detail lines per budget period, examples included. One login's ledger
+--- Irregular and gap detail lines per budget period. One login's ledger
 --- capture holds 300 lines: the heaviest saved session used 148 and the
---- count cleanup may spend 120 after receives, which leaves 32 for this
---- notice, these lines and the visit lines.
+--- count cleanup may spend 120 after receives, which leaves 32 for these
+--- twelve, the three examples, the notice and the visit lines.
 GBL.READ_PROBE_LINE_BUDGET = 12
 
 --- How many shifted logs are written out as examples per budget period.
+--- They are not charged to the budget, or reorders that spent it first
+--- would cost the one check of the probe against raw sequences.
 GBL.READ_PROBE_EXAMPLES = 3
+
+--- How long after a log's previous read a comparison still says something
+--- when nothing lines up. The periodic rescan runs every 3 seconds and a
+--- sort reads every 15 ops, so 30 covers both. Past it a whole log can
+--- have turned over: a bank reopened later, or a tab that answers late.
+GBL.READ_PROBE_FRESH_SECONDS = 30
 
 local LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 local SEP = "\1"
@@ -112,24 +135,14 @@ local function fitsAt(old, new, tail)
     return found
 end
 
---- Length of the longest common subsequence of two reads.
-local function sharedInOrder(old, new)
-    local prev = {}
-    for j = 0, #new do prev[j] = 0 end
-    for i = 1, #old do
-        local row = { [0] = 0 }
-        for j = 1, #new do
-            if old[i] == new[j] then
-                row[j] = prev[j - 1] + 1
-            elseif prev[j] >= row[j - 1] then
-                row[j] = prev[j]
-            else
-                row[j] = row[j - 1]
-            end
-        end
-        prev = row
+--- Whether the two reads hold any entry in common.
+local function sharesAny(old, new)
+    local held = {}
+    for _, key in ipairs(old) do held[key] = true end
+    for _, key in ipairs(new) do
+        if held[key] then return true end
     end
-    return prev[#new]
+    return false
 end
 
 --- Line one read of a log up against the previous one. Pure.
@@ -164,13 +177,16 @@ function GBL:_AlignLogReads(old, new)
         at = "head"
     end
 
+    -- Any overlap is a shift, whatever else the reads share: arrivals
+    -- that repeat earlier entries are ordinary. A reorder is what is left
+    -- when the reads share entries and line up at neither end.
     local kind
-    if sharedInOrder(old, new) > kept then
-        kind = "irregular"
-    elseif kept == 0 then
-        kind = "gap"
-    else
+    if kept > 0 then
         kind = "shifted"
+    elseif sharesAny(old, new) then
+        kind = "irregular"
+    else
+        kind = "gap"
     end
     return {
         kind = kind, at = at, side = side,
@@ -219,12 +235,13 @@ local function asLetters(old, new)
     return was, spell(new)
 end
 
---- Write one detail line if the budget allows, and say so when it is the
--- line that spends it.
+--- Write one detail line. A charged line is written only while the budget
+-- allows, and the one that spends it is followed by the notice.
+-- @param charged boolean false for an example, which the budget does not count
 -- @return boolean true when the line was written
-local function writeDetail(self, on, logKey, r, why, old, new)
+local function writeDetail(self, charged, on, logKey, r, why, old, new)
     local used = self._readProbeDetail or 0
-    if used >= self.READ_PROBE_LINE_BUDGET then
+    if charged and used >= self.READ_PROBE_LINE_BUDGET then
         budgetNotice(self)
         return false
     end
@@ -232,9 +249,11 @@ local function writeDetail(self, on, logKey, r, why, old, new)
     self:LedgerInfo("Bank log probe log: on=%s log=%s kind=%s at=%s n=%d prev=%d"
         .. " kept=%d new=%d gone=%d why=%s was=%s now=%s",
         on, logKey, r.kind, r.at or "none", #new, #old, r.kept, r.new, r.gone, why, was, now)
-    used = used + 1
-    self._readProbeDetail = used
-    if used >= self.READ_PROBE_LINE_BUDGET then budgetNotice(self) end
+    if charged then
+        used = used + 1
+        self._readProbeDetail = used
+        if used >= self.READ_PROBE_LINE_BUDGET then budgetNotice(self) end
+    end
     return true
 end
 
@@ -246,17 +265,35 @@ local function newVisit()
     return {
         reads = 0, logs = 0, same = 0, shifted = 0, gap = 0, irregular = 0,
         unanswered = 0, tail = 0, head = 0, either = 0, new = 0,
-        paired = 0, src = 0, dst = 0, other = 0, unjudged = 0,
+        paired = 0, late = 0, src = 0, dst = 0, other = 0, unjudged = 0,
     }
 end
 
---- What an entry is matched on: type, player, item id, count and tabs.
-local function entryKey(self, entry)
+--- What a link names, without its text: "item:12345", or "battlepet:868"
+-- for a caged pet, whose link carries no item id.
+local function linkIdentity(link)
+    if type(link) ~= "string" then return nil end
+    return link:match("|H(%a+:%-?%d+)") or link:match("(%a+:%-?%d+)")
+end
+
+--- What an entry is matched on: type, player, what its link names, count
+--- and tabs.
+local function entryKey(entry)
     return table.concat({
         tostring(entry.type), tostring(entry.name),
-        tostring(self:ExtractItemID(entry.link)), tostring(entry.count),
+        tostring(linkIdentity(entry.link)), tostring(entry.count),
         tostring(entry.tab1), tostring(entry.tab2),
     }, SEP)
+end
+
+--- Count the copies a read left without a partner, once the read after it
+-- has had its chance to show the other one.
+local function settle(visit, held)
+    if not held then return end
+    for _, copies in pairs(held) do
+        visit.src = visit.src + copies.src
+        visit.dst = visit.dst + copies.dst
+    end
 end
 
 local function onRead(self, on, guildData, summary)
@@ -267,6 +304,7 @@ local function onRead(self, on, guildData, summary)
     end
     st.cycle = st.cycle + 1
     local cycle = st.cycle
+    local now = GetServerTime()
     local visit = st.visit
     if not visit then
         visit = newVisit()
@@ -282,7 +320,7 @@ local function onRead(self, on, guildData, summary)
         local entries = d.entries
         if entries then
             local keys = {}
-            for i, entry in ipairs(entries) do keys[i] = entryKey(self, entry) end
+            for i, entry in ipairs(entries) do keys[i] = entryKey(entry) end
             local prev = st.logs[d.key]
 
             if #keys == 0 then
@@ -296,9 +334,11 @@ local function onRead(self, on, guildData, summary)
             else
                 if prev then
                     local r = self:_AlignLogReads(prev.keys, keys)
-                    if on == "open" and r.kind == "irregular" and r.kept == 0 then
-                        r.kind = "gap"
-                    end
+                    -- Long after the previous read a whole log can have
+                    -- turned over, so a read that lines up nowhere says
+                    -- nothing then, whatever it shares.
+                    local fresh = (now - prev.time) <= self.READ_PROBE_FRESH_SECONDS
+                    if r.kind == "irregular" and not fresh then r.kind = "gap" end
                     visit.logs = visit.logs + 1
                     visit[r.kind] = visit[r.kind] + 1
 
@@ -326,14 +366,14 @@ local function onRead(self, on, guildData, summary)
                         visit.new = visit.new + r.new
                         visit[r.at] = visit[r.at] + 1
                         if (self._readProbeExamples or 0) < self.READ_PROBE_EXAMPLES
-                            and writeDetail(self, on, d.key, r, "example", prev.keys, keys) then
+                            and writeDetail(self, false, on, d.key, r, "example", prev.keys, keys) then
                             self._readProbeExamples = (self._readProbeExamples or 0) + 1
                         end
-                    elseif r.kind == "irregular" or (r.kind == "gap" and on == "rescan") then
-                        writeDetail(self, on, d.key, r, r.kind, prev.keys, keys)
+                    elseif fresh and (r.kind == "irregular" or r.kind == "gap") then
+                        writeDetail(self, true, on, d.key, r, r.kind, prev.keys, keys)
                     end
                 end
-                st.logs[d.key] = { keys = keys, cycle = cycle }
+                st.logs[d.key] = { keys = keys, cycle = cycle, time = now }
             end
         end
     end
@@ -359,26 +399,50 @@ local function onRead(self, on, guildData, summary)
             end
         end
     end
+
+    -- A copy pairs with its partner in this read, or with one the read
+    -- before left waiting: one tab can answer a read after the other, and
+    -- until it does the client gives its previous log. What is still
+    -- alone after that waits one read in turn.
+    local held, waiting = st.held, nil
     for _, key in ipairs(order) do
-        local matched = math.min(srcCount[key], dstCount[key])
+        local src, dst = srcCount[key], dstCount[key]
+        local matched = math.min(src, dst)
         visit.paired = visit.paired + matched
-        visit.src = visit.src + srcCount[key] - matched
-        visit.dst = visit.dst + dstCount[key] - matched
+        src, dst = src - matched, dst - matched
+
+        local before = held and held[key]
+        if before then
+            local withDst = math.min(src, before.dst)
+            local withSrc = math.min(dst, before.src)
+            visit.late = visit.late + withDst + withSrc
+            src, dst = src - withDst, dst - withSrc
+            before.dst, before.src = before.dst - withDst, before.src - withSrc
+        end
+
+        if src > 0 or dst > 0 then
+            waiting = waiting or {}
+            waiting[key] = { src = src, dst = dst }
+        end
     end
+    settle(visit, held)
+    st.held = waiting
 end
 
 local function onBankClosed(self)
     local st = self._readProbe
     local visit = st and st.visit
     if not visit then return end
+    settle(visit, st.held)
+    st.held = nil
     st.visit = nil
     if visit.shifted + visit.gap + visit.irregular + visit.unanswered == 0 then return end
     self:LedgerInfo("Bank log probe: on=close reads=%d logs=%d same=%d shifted=%d gap=%d"
         .. " irregular=%d unanswered=%d at=tail:%d,head:%d,either:%d new=%d"
-        .. " moves=paired:%d,src:%d,dst:%d,other:%d,unjudged:%d detail=%d/%d",
+        .. " moves=paired:%d,late:%d,src:%d,dst:%d,other:%d,unjudged:%d detail=%d/%d",
         visit.reads, visit.logs, visit.same, visit.shifted, visit.gap,
         visit.irregular, visit.unanswered, visit.tail, visit.head, visit.either, visit.new,
-        visit.paired, visit.src, visit.dst, visit.other, visit.unjudged,
+        visit.paired, visit.late, visit.src, visit.dst, visit.other, visit.unjudged,
         self._readProbeDetail or 0, self.READ_PROBE_LINE_BUDGET)
 end
 

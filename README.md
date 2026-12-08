@@ -81,7 +81,7 @@ Auctionator is an optional dependency. With it installed, the Restock tab can se
 | `/gbl synclog` | Show the sync-channel session log in a copy-pastable pop-up |
 | `/gbl sortlog` | Show the sort-channel session log in a copy-pastable pop-up |
 | `/gbl systemlog` | Show the system-channel session log (restock purchases, bank scans, migrations) in a copy-pastable pop-up |
-| `/gbl ledgerlog` | Show what each guild bank log read recorded: how many entries it read and stored per tab, and any entry it could not record. Also what the duplicate cleanup removed |
+| `/gbl ledgerlog` | Show what each guild bank log read recorded: how many entries it read and stored per tab, and any entry it could not record. Also what the duplicate cleanup removed, and for now a temporary line per bank visit on what the bank's own log did between reads (#366) |
 | `/gbl logs` | Show the master log: every channel, merged in timestamp order |
 | `/gbl logs dump [N]` | Dump the last N master entries to chat (default 50) |
 | `/gbl logs clear sync\|sort\|system\|ledger\|all` | Truncate a channel |
