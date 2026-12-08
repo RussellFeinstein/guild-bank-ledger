@@ -21,7 +21,7 @@
 --   same       identical to the read before.
 --   shifted    lines up with it at one end as a queue step: nothing left,
 --              or the log is full, and no more arrived than
---              READ_PROBE_MAX_ARRIVALS for each read since.
+--              READ_PROBE_MAX_ARRIVALS.
 --   irregular  shares entries with it and no line-up is a queue step: the
 --              reads agree at neither end, or only by entries leaving a
 --              log that was not full, by the log shrinking, or by more
@@ -57,14 +57,26 @@
 -- entries. So a lone copy is claimed only against a log that was read
 -- cleanly and holds no such entry.
 --
--- WHAT IT CANNOT TELL (the spec has a case for each):
+-- WHAT IT CANNOT TELL (each is pinned in the spec, most in a case whose
+-- title opens "cannot"):
 --   * In the longest log of its kind seen, a reorder that happens to line
 --     up by an entry at one end reads as a shift. The money log is the
 --     only log of its kind, so it is always its own longest.
+--   * A busy log from a reorder, once more arrived than the limit. That
+--     can happen honestly: a tab that did not answer one read during a
+--     sort, a bank reopened inside the fresh window, a rescan interval
+--     set long. The read is counted irregular and its letters are written
+--     out. The limit does not grow with the time or the reads between,
+--     because twice the limit is more than a log holds and one entry
+--     repeated at an end would then read as a shift.
 --   * What a tab returns before it has answered. At a later visit that may
 --     be the log as the client kept it from the visit before, and the read
 --     after then shows everything since as arrived. That is why a move is
---     not judged on the read after a log's first.
+--     not judged on the read after a log's first. A log kept for two reads
+--     running gets past that: it reads the same twice, which is what a
+--     quiet live log looks like, and a move it then shows can read src or
+--     dst when its partner has already left the other log. Whether the
+--     client keeps a tab's log across visits at all is not recorded.
 --   * Which of two like moves a copy belongs to: an entry carries no id.
 --     A partner two reads late reads src (or dst) and then unjudged.
 --
@@ -135,12 +147,10 @@ GBL.READ_PROBE_EXAMPLES = 3
 --- tab that answers late, a rescan interval set longer than this.
 GBL.READ_PROBE_FRESH_SECONDS = 60
 
---- The most entries one log can gain in one read interval and still be
---- lined up. A sort issues 15 ops between two of its reads, and nothing
---- else moves that many. A log whose previous read is two reads old (the
---- tab did not answer one) may have gained twice as many. More than that,
---- with an end still agreeing, is a coincidence at that end and not a
---- shift.
+--- The most entries one log can gain between two reads and still be lined
+--- up. A sort issues 15 ops between two of its reads, and nothing else
+--- moves that many. Flat on purpose: scaled by the reads a tab missed it
+--- passed a log's own length and limited nothing (see the header).
 GBL.READ_PROBE_MAX_ARRIVALS = 20
 
 local LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -201,14 +211,13 @@ end
 -- @param fullLength number|nil The length a full log of this kind has,
 --   when one has been seen. Unknown, a read as long as the one before it
 --   is taken as possibly full.
--- @param reads number|nil How many reads ago `old` was taken (default 1)
 -- @return table { kind, at, side, kept, new, gone, fits }: kind is same,
 --   shifted, gap or irregular; at is the end new entries arrived at (tail,
 --   head, either), nil unless shifted; side is the end the kept overlap
 --   was found at; fits is how many line-ups a queue allows
-function GBL:_AlignLogReads(old, new, fullLength, reads)
+function GBL:_AlignLogReads(old, new, fullLength)
     local nOld, nNew = #old, #new
-    local limit = self.READ_PROBE_MAX_ARRIVALS * math.max(1, reads or 1)
+    local limit = self.READ_PROBE_MAX_ARRIVALS
     local tailFits = fitsAt(old, new, true)
     local headFits = fitsAt(old, new, false)
 
@@ -428,8 +437,7 @@ local function onRead(self, on, guildData, summary)
 
                 local lined = false
                 if prev then
-                    local r = self:_AlignLogReads(prev.keys, keys, st.longest[kindOfLog],
-                        cycle - prev.cycle)
+                    local r = self:_AlignLogReads(prev.keys, keys, st.longest[kindOfLog])
                     visit.logs = visit.logs + 1
                     visit[r.kind] = visit[r.kind] + 1
                     lined = (r.kind == "same" or r.kind == "shifted")
