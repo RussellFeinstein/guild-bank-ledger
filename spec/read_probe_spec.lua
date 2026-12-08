@@ -155,8 +155,9 @@ describe("Bank log read probe (step 2 of #366)", function()
 
     describe("lining one read up against the previous one", function()
         --- @param fullLength number|nil the length a full log has, when known
-        local function align(old, new, fullLength)
-            return GBL:_AlignLogReads(old, new, fullLength)
+        --- @param reads number|nil how many reads ago `old` was taken
+        local function align(old, new, fullLength, reads)
+            return GBL:_AlignLogReads(old, new, fullLength, reads)
         end
 
         --- n distinct entry keys, named from `first`.

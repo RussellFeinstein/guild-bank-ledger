@@ -21,16 +21,16 @@
 --   same       identical to the read before.
 --   shifted    lines up with it at one end as a queue step: nothing left,
 --              or the log is full, and no more arrived than
---              READ_PROBE_MAX_ARRIVALS.
---   irregular  shares entries with it and is not a queue step: it lines up
---              nowhere, or entries left a log that was not full, or the
---              log shrank, or more arrived than anything issues between
---              two reads. A shift whose arrivals repeat earlier entries is
---              a shift, not this.
+--              READ_PROBE_MAX_ARRIVALS for each read since.
+--   irregular  shares entries with it and no line-up is a queue step: the
+--              reads agree at neither end, or only by entries leaving a
+--              log that was not full, by the log shrinking, or by more
+--              arriving than anything issues. A shift whose arrivals
+--              repeat earlier entries is a shift, not this.
 --   gap        shares nothing with it.
+-- Only the line-ups a queue allows are counted, and only they name an end.
 -- "Full" is the longest log of its kind (a tab's, the money log) seen this
--- session. So in the longest log seen, a reorder that happens to line up
--- by an entry at one end cannot be told from a shift.
+-- session.
 --
 -- A previous read older than READ_PROBE_FRESH_SECONDS is no baseline, and
 -- the read is lined up against nothing: a whole log can turn over in that
@@ -41,21 +41,32 @@
 -- baseline either, and after one that held entries it is counted
 -- unanswered.
 --
--- A move is judged only where both tabs' logs can be trusted: both lined
--- up this read against the read just before, each one way only.
--- Otherwise it is unjudged. That keeps a tab that has not answered, a
--- stale previous read or a run of identical entries from reading as a
--- move with no partner. A judged copy is
+-- A MOVE is judged only where both tabs' logs can be trusted: each lined
+-- up on this read, one way only, against the read just before, and that
+-- read had lined up in turn. Otherwise it is unjudged. A judged copy is
 --   paired    with its partner in the same read,
---   late      with its partner one read later: one tab can answer a read
+--   late      with its partner one read apart: one tab can answer a read
 --             after the other, and until then the client may give its
---             previous log,
+--             previous log. A waiting copy pairs before a newer one,
 --   src, dst  when the read after could judge both tabs and the other log
---             showed nothing,
---   unjudged  when that read could not judge them, or the window closed
---             before it.
+--             holds nothing like it,
+--   unjudged  when the other log does hold one like it (listed before the
+--             probe first read that log, or a like move's), when that read
+--             could not judge, or when the window closed before it.
 -- paired and late count pairs; src, dst, other and unjudged count log
--- entries.
+-- entries. So a lone copy is claimed only against a log that was read
+-- cleanly and holds no such entry.
+--
+-- WHAT IT CANNOT TELL (the spec has a case for each):
+--   * In the longest log of its kind seen, a reorder that happens to line
+--     up by an entry at one end reads as a shift. The money log is the
+--     only log of its kind, so it is always its own longest.
+--   * What a tab returns before it has answered. At a later visit that may
+--     be the log as the client kept it from the visit before, and the read
+--     after then shows everything since as arrived. That is why a move is
+--     not judged on the read after a log's first.
+--   * Which of two like moves a copy belongs to: an entry carries no id.
+--     A partner two reads late reads src (or dst) and then unjudged.
 --
 -- Four lines on the ledger channel, key=value tokens, no names:
 --
@@ -73,9 +84,9 @@
 --     A detail line: the two reads as one letter per entry, equal entries
 --     equal letters. why=example for the first three shifted logs, the
 --     check of this probe against raw sequences, which are not charged to
---     the budget. why=irregular and why=gap for those kinds: kept=, new=
---     and gone= there are what the best line-up would give, so read the
---     letters.
+--     the budget. why=irregular and why=gap for those kinds: at= is none,
+--     and kept=, new= and gone= are what the largest overlap would give,
+--     so read the letters.
 --
 --   Bank log probe budget: N irregular and gap lines spent, ...
 --     Those lines repeat with nobody acting, when another member's
@@ -124,10 +135,12 @@ GBL.READ_PROBE_EXAMPLES = 3
 --- tab that answers late, a rescan interval set longer than this.
 GBL.READ_PROBE_FRESH_SECONDS = 60
 
---- The most entries one log can gain between two reads that are lined up.
---- A sort issues 15 ops between two of its reads, and nothing else moves
---- that many inside the window above. More than this, with an end still
---- lining up, is a coincidence at that end and not a shift.
+--- The most entries one log can gain in one read interval and still be
+--- lined up. A sort issues 15 ops between two of its reads, and nothing
+--- else moves that many. A log whose previous read is two reads old (the
+--- tab did not answer one) may have gained twice as many. More than that,
+--- with an end still agreeing, is a coincidence at that end and not a
+--- shift.
 GBL.READ_PROBE_MAX_ARRIVALS = 20
 
 local LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -163,6 +176,15 @@ local function fitsAt(old, new, tail)
     return found
 end
 
+--- Whether keeping `len` entries is a step a queue can take: no more
+--- arrived than the limit, and nothing left unless the log is full (it did
+--- not shrink, and it is as long as the longest of its kind seen).
+local function isQueueStep(nOld, nNew, len, fullLength, limit)
+    if nNew - len > limit then return false end
+    if nOld == len then return true end
+    return nNew >= nOld and (fullLength == nil or nNew >= fullLength)
+end
+
 --- Whether the two reads hold any entry in common.
 local function sharesAny(old, new)
     local held = {}
@@ -179,54 +201,56 @@ end
 -- @param fullLength number|nil The length a full log of this kind has,
 --   when one has been seen. Unknown, a read as long as the one before it
 --   is taken as possibly full.
+-- @param reads number|nil How many reads ago `old` was taken (default 1)
 -- @return table { kind, at, side, kept, new, gone, fits }: kind is same,
 --   shifted, gap or irregular; at is the end new entries arrived at (tail,
---   head, either, or nil when no end lines up); side is the end the chosen
---   overlap was found at; fits is how many ways the reads line up
-function GBL:_AlignLogReads(old, new, fullLength)
+--   head, either), nil unless shifted; side is the end the kept overlap
+--   was found at; fits is how many line-ups a queue allows
+function GBL:_AlignLogReads(old, new, fullLength, reads)
     local nOld, nNew = #old, #new
+    local limit = self.READ_PROBE_MAX_ARRIVALS * math.max(1, reads or 1)
     local tailFits = fitsAt(old, new, true)
     local headFits = fitsAt(old, new, false)
-    local kTail = tailFits[#tailFits] or 0
-    local kHead = headFits[#headFits] or 0
 
-    if nOld == nNew and kTail == nOld then
+    -- The line-ups a queue allows at each end, and the largest of them.
+    local tailOk, headOk, kept, side = 0, 0, 0, nil
+    for _, len in ipairs(tailFits) do
+        if isQueueStep(nOld, nNew, len, fullLength, limit) then
+            tailOk = tailOk + 1
+            if len > kept then kept, side = len, "tail" end
+        end
+    end
+    for _, len in ipairs(headFits) do
+        if isQueueStep(nOld, nNew, len, fullLength, limit) then
+            headOk = headOk + 1
+            if len > kept then kept, side = len, "head" end
+        end
+    end
+
+    if nOld == nNew and (tailFits[#tailFits] or 0) == nOld then
         -- Identical. The unshifted reading is found from both ends: once.
-        local fits = #tailFits + #headFits
+        local fits = tailOk + headOk
         if nOld > 0 then fits = fits - 1 end
         return { kind = "same", kept = nOld, new = 0, gone = 0, fits = fits }
     end
 
-    local side = (kHead > kTail) and "head" or "tail"
-    local kept = math.max(kTail, kHead)
-    local gone, arrived = nOld - kept, nNew - kept
-    local at
-    if #tailFits > 0 and #headFits > 0 then
-        at = "either"
-    elseif #tailFits > 0 then
-        at = "tail"
-    elseif #headFits > 0 then
-        at = "head"
+    if side then
+        return {
+            kind = "shifted",
+            at = (tailOk > 0 and headOk > 0) and "either" or side,
+            side = side,
+            kept = kept, new = nNew - kept, gone = nOld - kept,
+            fits = tailOk + headOk,
+        }
     end
 
-    local kind
-    if kept == 0 then
-        kind = sharesAny(old, new) and "irregular" or "gap"
-    else
-        -- Lined up at an end. A queue step only if what left could have
-        -- left: nothing did, or the log is full (it did not shrink, and
-        -- it is as long as the longest of its kind seen).
-        local full = nNew >= nOld and (fullLength == nil or nNew >= fullLength)
-        if (gone > 0 and not full) or arrived > self.READ_PROBE_MAX_ARRIVALS then
-            kind = "irregular"
-        else
-            kind = "shifted"
-        end
-    end
+    -- No line-up a queue allows. The counts are what the largest overlap
+    -- would give, for a person reading the detail line.
+    local best = math.max(tailFits[#tailFits] or 0, headFits[#headFits] or 0)
     return {
-        kind = kind, at = at, side = side,
-        kept = kept, new = arrived, gone = gone,
-        fits = #tailFits + #headFits,
+        kind = sharesAny(old, new) and "irregular" or "gap",
+        kept = best, new = nNew - best, gone = nOld - best,
+        fits = 0,
     }
 end
 
@@ -322,17 +346,29 @@ local function entryKey(entry)
 end
 
 --- Count the copies the read before left waiting for a partner that did
--- not come. They are src or dst only when this read could judge both of
--- their tabs, so the other log had its chance to show one. Without a
--- `clean` (the window closed first) they are unjudged.
-local function settle(visit, held, clean)
+-- not come. A copy is src or dst only when this read could judge both of
+-- its tabs and the other tab's log holds nothing like it. If that log
+-- does hold one, or the read could not judge them, or the window closed
+-- first (no `clean`), the copy is unjudged.
+-- @param clean table|nil tab -> whether its log can be trusted this read
+-- @param holds table|nil tab -> the set of entry keys its log holds now
+local function settle(visit, held, clean, holds)
     if not held then return end
-    for _, copies in pairs(held) do
-        if clean and clean[copies.from] and clean[copies.to] then
+    for key, copies in pairs(held) do
+        local judged = clean and clean[copies.from] and clean[copies.to]
+        local function alone(otherTab)
+            return judged and not (holds[otherTab] and holds[otherTab][key])
+        end
+        -- A source copy waits on the destination log, and the reverse.
+        if alone(copies.to) then
             visit.src = visit.src + copies.src
+        else
+            visit.unjudged = visit.unjudged + copies.src
+        end
+        if alone(copies.from) then
             visit.dst = visit.dst + copies.dst
         else
-            visit.unjudged = visit.unjudged + copies.src + copies.dst
+            visit.unjudged = visit.unjudged + copies.dst
         end
     end
 end
@@ -353,9 +389,9 @@ local function onRead(self, on, guildData, summary)
     end
     visit.reads = visit.reads + 1
 
-    -- Per tab: whether its log can be trusted this read, and the moves
-    -- that arrived in it.
-    local clean, arrived = {}, {}
+    -- Per tab: whether its log can be trusted this read, the entries it
+    -- holds, and the moves that arrived in it.
+    local clean, holds, arrived = {}, {}, {}
 
     for _, d in ipairs(summary.tabs or {}) do
         local entries = d.entries
@@ -384,14 +420,25 @@ local function onRead(self, on, guildData, summary)
                 local kindOfLog = tab and "tab" or d.key
                 if #keys > (st.longest[kindOfLog] or 0) then st.longest[kindOfLog] = #keys end
 
+                if tab then
+                    local set = {}
+                    for _, key in ipairs(keys) do set[key] = true end
+                    holds[tab] = set
+                end
+
+                local lined = false
                 if prev then
-                    local r = self:_AlignLogReads(prev.keys, keys, st.longest[kindOfLog])
+                    local r = self:_AlignLogReads(prev.keys, keys, st.longest[kindOfLog],
+                        cycle - prev.cycle)
                     visit.logs = visit.logs + 1
                     visit[r.kind] = visit[r.kind] + 1
+                    lined = (r.kind == "same" or r.kind == "shifted")
 
-                    local lined = (r.kind == "same" or r.kind == "shifted")
                     if tab and lined then
-                        clean[tab] = (prev.cycle == cycle - 1 and r.fits == 1)
+                        -- Trusted for moves: lined up one way against the
+                        -- read just before, which had lined up in turn. A
+                        -- log's first read may be one the client had kept.
+                        clean[tab] = (prev.lined and prev.cycle == cycle - 1 and r.fits == 1)
                         local first, last = 1, 0
                         if r.kind == "shifted" then
                             if r.side == "tail" then
@@ -419,7 +466,7 @@ local function onRead(self, on, guildData, summary)
                         writeDetail(self, true, on, d.key, r, r.kind, prev.keys, keys)
                     end
                 end
-                st.logs[d.key] = { keys = keys, cycle = cycle, time = now }
+                st.logs[d.key] = { keys = keys, cycle = cycle, time = now, lined = lined }
             end
         end
     end
@@ -447,14 +494,12 @@ local function onRead(self, on, guildData, summary)
         end
     end
 
-    -- A copy pairs with its partner in this read, or with one the read
-    -- before left waiting. What is still alone waits one read in turn.
+    -- A copy pairs first with one the read before left waiting, which is
+    -- the older, and then with its partner in this read. What is still
+    -- alone waits one read in turn.
     local held, waiting = st.held, nil
     for _, key in ipairs(order) do
         local src, dst = srcCount[key], dstCount[key]
-        local matched = math.min(src, dst)
-        visit.paired = visit.paired + matched
-        src, dst = src - matched, dst - matched
 
         local before = held and held[key]
         if before then
@@ -465,12 +510,16 @@ local function onRead(self, on, guildData, summary)
             before.dst, before.src = before.dst - withDst, before.src - withSrc
         end
 
+        local matched = math.min(src, dst)
+        visit.paired = visit.paired + matched
+        src, dst = src - matched, dst - matched
+
         if src > 0 or dst > 0 then
             waiting = waiting or {}
             waiting[key] = { src = src, dst = dst, from = tabsOf[key].from, to = tabsOf[key].to }
         end
     end
-    settle(visit, held, clean)
+    settle(visit, held, clean, holds)
     st.held = waiting
 end
 
@@ -478,7 +527,7 @@ local function onBankClosed(self)
     local st = self._readProbe
     local visit = st and st.visit
     if not visit then return end
-    settle(visit, st.held, nil)
+    settle(visit, st.held, nil, nil)
     st.held = nil
     st.visit = nil
     if visit.shifted + visit.gap + visit.irregular + visit.unanswered == 0 then return end
