@@ -22,6 +22,11 @@
 -- One that cannot be a queue step is irregular. A previous read older
 -- than READ_PROBE_FRESH_SECONDS is no baseline at all.
 --
+-- A move is judged only in logs that have lined up twice running, each
+-- one way only. Its copy is src or dst only when the other log, on the
+-- read after, holds nothing like it; if that log holds one, or the read
+-- cannot be judged, or the window closes first, the copy is unjudged.
+--
 -- Fixtures: a deposit carries no tab1, as the client sends it. The shared
 -- Helpers.makeTransaction fills `tab1 = tab or 1`, the default that hid
 -- #67, so these entries are built by hand.
@@ -272,6 +277,9 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals("irregular", r.kind)
             assert.equals(1, r.kept)
             assert.equals(4, r.gone)
+            -- No end is named: neither line-up is one a queue allows.
+            assert.is_nil(r.at)
+            assert.equals(0, r.fits)
         end)
 
         it("cannot tell that reorder from a shift when the log may be full (5)", function()
@@ -307,6 +315,18 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals(limit, r.new)
         end)
 
+        it("allows as many arrivals again for each read the previous one is old (5)", function()
+            -- A tab that did not answer one read is lined up against the
+            -- read before that, and a sort can have issued 30 moves since.
+            local old = run(1, 25)
+            local two = concat(run(23, 3), run(301, 22))
+            assert.equals("irregular", align(old, two, 25).kind)
+            local r = align(old, two, 25, 2)
+            assert.equals("shifted", r.kind)
+            assert.equals("tail", r.at)
+            assert.equals(22, r.new)
+        end)
+
         it("reads either when the reads line up at both ends (6)", function()
             local r = align({ "P", "Q", "R", "S" }, { "R", "S", "P", "Q" })
             assert.equals("shifted", r.kind)
@@ -332,6 +352,35 @@ describe("Bank log read probe (step 2 of #366)", function()
             local r = align({ "A", "A", "A", "A" }, { "A", "A", "A", "A" })
             assert.equals("same", r.kind)
             assert.equals(7, r.fits)
+            -- In a log known not to be full nothing can have left, so the
+            -- unshifted reading is the only one.
+            assert.equals(1, align({ "A", "A", "A", "A" }, { "A", "A", "A", "A" }, 25).fits)
+        end)
+
+        it("counts only the line-ups a queue allows (6)", function()
+            -- One entry arrived at the tail of a three-entry log. The reads
+            -- also agree with one entry kept, which would take two entries
+            -- leaving a log that is not full.
+            local r = align({ "A", "B", "A" }, { "A", "B", "A", "M" }, 6)
+            assert.equals("shifted", r.kind)
+            assert.equals("tail", r.at)
+            assert.equals(3, r.kept)
+            assert.equals(1, r.new)
+            assert.equals(1, r.fits)
+            -- With no longer log seen, four entries may be a full log.
+            assert.equals(2, align({ "A", "B", "A" }, { "A", "B", "A", "M" }).fits)
+        end)
+
+        it("names an end only by a line-up a queue allows (6)", function()
+            -- The head lines up by one entry, which a log that is not full
+            -- cannot have done.
+            local r = align({ "A", "B", "A" }, { "A", "B", "A", "A" }, 25)
+            assert.equals("shifted", r.kind)
+            assert.equals("tail", r.at)
+            assert.equals(1, r.fits)
+            local unknown = align({ "A", "B", "A" }, { "A", "B", "A", "A" })
+            assert.equals("either", unknown.at)
+            assert.equals(3, unknown.fits)
         end)
 
         it("does not raise on an empty read on either side (7)", function()
@@ -587,12 +636,39 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals("1", token(line, "new"))
         end)
 
+        it("does not call a busy log irregular for the read it missed (13)", function()
+            -- A full log, one read the tab does not answer, and 22 entries
+            -- arrived by the read after: more than one read interval
+            -- brings, and no more than two do.
+            local old = {}
+            for i = 1, 25 do old[i] = dep(A, 300 + i, 1) end
+            setLog(1, old)
+            openRead()
+            setLog(1, {})
+            rescan()
+            local new = { old[23], old[24], old[25] }
+            for i = 1, 22 do new[#new + 1] = dep(B, 400 + i, 1) end
+            setLog(1, new)
+            rescan()
+            closeBank()
+
+            local line = visitLine()
+            assert.equals("1", token(line, "unanswered"))
+            assert.equals("1", token(line, "shifted"))
+            assert.equals("0", token(line, "irregular"))
+            assert.equals("22", token(line, "new"))
+            assert.equals("0/" .. GBL.READ_PROBE_LINE_BUDGET, token(line, "detail"))
+        end)
+
         describe("a move between two tabs (14)", function()
             before_each(function()
                 setLog(1, { dep(A, 101, 5) })
                 setLog(2, { dep(B, 102, 3) })
                 setLog(3, { dep(C, 103, 1) })
                 openRead()
+                -- A quiet read, so that every log has lined up once: a
+                -- move is not judged on the read after a log's first.
+                rescan()
             end)
 
             it("is paired when both logs show it on one rescan", function()
@@ -637,7 +713,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 -- The copy waits one read for its partner, and that read
                 -- cannot be judged: the destination tab reads 0 (#336).
                 -- When it answers a read later its own previous read is
-                -- stale, so its copy is unjudged too. No lone src.
+                -- two reads old, so its copy is unjudged too. No lone src.
                 local second = MockWoW.guildBank.transactionLogs[2]
                 setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
                 rescan()
@@ -663,14 +739,19 @@ describe("Bank log read probe (step 2 of #366)", function()
                     token(visitLine(), "moves"))
             end)
 
-            it("pairs each copy once when one log shows two and the other one", function()
+            it("pairs each copy once, and claims no lone copy while the other log holds one like it", function()
+                -- Two like moves in the source log and one in the
+                -- destination log. Which of the two the destination's
+                -- entry belongs to is not something an entry says, and
+                -- across reads that is the difference between a late
+                -- partner and none. So the rule is the plain one.
                 setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2), dep(A, 105, 2),
                     mv(A, 200, 10, 1, 2) })
                 setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
                 rescan()
                 rescan()
                 closeBank()
-                assert.equals("paired:1,late:0,src:1,dst:0,other:0,unjudged:0",
+                assert.equals("paired:1,late:0,src:0,dst:0,other:0,unjudged:1",
                     token(visitLine(), "moves"))
             end)
 
@@ -717,7 +798,11 @@ describe("Bank log read probe (step 2 of #366)", function()
                     token(visitLine(), "moves"))
             end)
 
-            it("is src and then dst when the two logs show it two reads apart", function()
+            it("is src and then unjudged when the two logs show it two reads apart", function()
+                -- The source copy waited its read and the destination log
+                -- held nothing like it: src. The destination copy then
+                -- arrives while the source log holds one like it, which
+                -- nothing ties to it: unjudged, and not a second lone copy.
                 setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
                 rescan()
                 rescan()
@@ -725,7 +810,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 rescan()
                 rescan()
                 closeBank()
-                assert.equals("paired:0,late:0,src:1,dst:1,other:0,unjudged:0",
+                assert.equals("paired:0,late:0,src:1,dst:0,other:0,unjudged:1",
                     token(visitLine(), "moves"))
             end)
 
@@ -739,12 +824,68 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.equals("paired:0,late:0,src:1,dst:1,other:0,unjudged:0",
                     token(visitLine(), "moves"))
             end)
+
+            it("pairs a waiting copy before a newer one like it", function()
+                -- The same move made twice, the destination tab a read
+                -- behind each time. Each copy's partner is the one that
+                -- came a read after it, not the one that came with it.
+                local move = mv(A, 200, 10, 1, 2)
+                setLog(1, { dep(A, 101, 5), move })
+                rescan()
+                setLog(1, { dep(A, 101, 5), move, move })
+                setLog(2, { dep(B, 102, 3), move })
+                rescan()
+                setLog(2, { dep(B, 102, 3), move, move })
+                rescan()
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:2,src:0,dst:0,other:0,unjudged:0",
+                    token(visitLine(), "moves"))
+            end)
+
+            it("claims no lone copy when the window was closed between the two", function()
+                -- The source log shows the move, the window closes inside
+                -- that rescan, and five seconds later the destination log
+                -- shows it on the open read. Both logs listed it.
+                setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:1",
+                    token(visitLine(), "moves"))
+
+                MockWoW.serverTime = MockWoW.serverTime + 5
+                reopenBank()
+                setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+                openRead()
+                rescan()
+                closeBank()
+                assert.equals(2, #probeLines(VISIT))
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:1",
+                    token(visitLine(), "moves"))
+            end)
         end)
 
         describe("a move that cannot be judged (15)", function()
+            it("is unjudged on the read after a log's first read", function()
+                -- A log's first read may be what the client had kept from
+                -- an earlier visit. The read after it then shows everything
+                -- since as arrived, moves whose partner has long left the
+                -- other log among them.
+                setLog(1, { dep(A, 101, 5) })
+                setLog(2, { dep(B, 102, 3) })
+                openRead()
+                setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+                rescan()
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:1",
+                    token(visitLine(), "moves"))
+            end)
+
             it("is unjudged when the other tab's log had no previous read", function()
                 setLog(1, { dep(A, 101, 5) })
                 openRead()
+                rescan()
                 setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
                 setLog(2, { mv(A, 200, 10, 1, 2) })
                 rescan()
@@ -757,6 +898,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(1, { dep(A, 101, 5) })
                 setLog(2, { dep(B, 102, 3) })
                 openRead()
+                rescan()
                 setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
                 setLog(2, {})
                 rescan()
@@ -771,6 +913,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(1, { dep(A, 101, 5) })
                 setLog(2, { dep(B, 102, 3) })
                 openRead()
+                rescan()
                 local saved = MockWoW.guildBank.transactionLogs[2]
                 setLog(2, {})
                 rescan()
@@ -787,9 +930,12 @@ describe("Bank log read probe (step 2 of #366)", function()
             it("is unjudged when a log lines up more than one way", function()
                 -- Two identical deposits: the new read fits with one of them
                 -- kept or with both, so which entries are new is not known.
+                -- (Three entries is the longest log seen, so it may be a
+                -- full one, and an entry may have left it.)
                 setLog(1, { dep(A, 101, 5), dep(A, 101, 5) })
                 setLog(2, { dep(B, 102, 3) })
                 openRead()
+                rescan()
                 setLog(1, { dep(A, 101, 5), dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
                 setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
                 rescan()
@@ -913,6 +1059,27 @@ describe("Bank log read probe (step 2 of #366)", function()
             openRead()
             closeBank()
             assert.equals(0, #probeLines("Bank log probe"))
+        end)
+
+        it("claims no lone copy for a move one log listed before the visit's first read (16)", function()
+            setLog(1, { dep(A, 101, 5) })
+            setLog(2, { dep(B, 102, 3) })
+            openRead()
+            closeBank()
+            MockWoW.serverTime = MockWoW.serverTime + 600
+            reopenBank()
+            -- The destination tab answers at open with the move already in
+            -- its log. The source tab answers a read later.
+            setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+            openRead()
+            MockWoW.serverTime = MockWoW.serverTime + 3
+            setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+            rescan()
+            MockWoW.serverTime = MockWoW.serverTime + 3
+            rescan()
+            closeBank()
+            assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:1",
+                token(visitLine(), "moves"))
         end)
 
         describe("a bank reopened within seconds (16)", function()
@@ -1070,6 +1237,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.equals(1, #detail)
                 assert.equals("irregular", token(detail[1], "why"))
                 assert.equals("T2", token(detail[1], "log"))
+                assert.equals("none", token(detail[1], "at"))
                 assert.equals("1", token(detail[1], "kept"))
                 assert.equals("ABCDA", token(detail[1], "was"))
                 assert.equals("ACBDA", token(detail[1], "now"))
