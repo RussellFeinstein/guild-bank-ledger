@@ -36,12 +36,17 @@ describe("Ledger log lines (#85)", function()
         link = Helpers.makeItemLink(12345, "Flask", 1)
     end)
 
-    --- Ledger lines at one level (nil for every level), oldest first.
+    --- The read's own lines at one level (nil for every level), oldest
+    -- first. Selected by prefix, because the ledger channel has other
+    -- producers and these cases count and index the read's lines. The one
+    -- case that says a quiet rescan writes nothing reads the whole channel.
+    local READ_PREFIX = "Bank log read:"
     local function lines(level)
         local out = {}
         local log = GBL:GetLog("ledger")
         for i = #log, 1, -1 do
-            if level == nil or log[i].level == level then
+            if (level == nil or log[i].level == level)
+                and log[i].message:sub(1, #READ_PREFIX) == READ_PREFIX then
                 out[#out + 1] = log[i].message
             end
         end
