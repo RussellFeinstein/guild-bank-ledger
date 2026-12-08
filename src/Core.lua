@@ -89,7 +89,7 @@ local defaults = {
                     },
                 },
                 -- teams: reserved for the planned Teams feature (raid team
-                -- assignment, docs/ROADMAP.md). Nothing writes it yet. Do not repurpose.
+                -- assignment, listed on #382). Nothing writes it yet. Do not repurpose.
                 teams = {},
                 altLinks = {},
                 -- stockAlerts: reserved for the planned low-stock alerts feature
