@@ -5,6 +5,11 @@ All notable changes to GuildBankLedger will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `/gbl ledgerlog` gains a temporary line for each guild bank visit that says what the bank's own log did while the window was open: whether each tab's log kept its order from one read to the next, and whether items moved between two tabs showed up in both tabs' logs. A few detail lines show two reads side by side as letters, with no player or item names. Nothing about what is recorded changes. The lines are there to settle how a fix for miscounted duplicates should work (#366), and they will be removed with that fix.
+
 ## [0.43.6] - 2026-12-07
 
 ### Added

@@ -2187,6 +2187,10 @@ function GBL:OnBankClosed()
     -- Clear session-local batch caches so next bank open starts fresh
     self._lastTabBatchCounts = {}
     self._lastMoneyBatchCounts = nil
+    -- TEMPORARY (step 2 of #366): the read probe writes its line for the
+    -- visit (src/ReadProbe.lua). Guarded and protected: it must not stop
+    -- the close.
+    if self._ReadProbeOnBankClosed then pcall(self._ReadProbeOnBankClosed, self) end
     self:SendMessage("GBL_BANK_CLOSED")
 
     if wasScanning then
