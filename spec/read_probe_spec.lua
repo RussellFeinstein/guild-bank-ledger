@@ -5,14 +5,22 @@
 -- The probe answers two things about the bank's own log, and stores
 -- nothing: whether a tab's log keeps its order between two reads (and
 -- which end is newest), and whether a move between two tabs shows in
--- both tabs' logs in the same read (#372).
+-- both tabs' logs, in one read or one read apart (#372).
 --
--- Three lines on the ledger channel, each with its own prefix, and the
+-- Four lines on the ledger channel, each with its own prefix, and the
 -- needles here carry the colon so one never matches another:
 --   "Bank log probe: "        one per bank visit, written at close
---   "Bank log probe log: "    a detail line, budgeted
+--   "Bank log probe log: "    a detail line: three examples, which are
+--                             free, then irregular and gap lines, which
+--                             are budgeted
 --   "Bank log probe budget: " the notice that the budget is spent
 --   "Bank log probe error: "  a raise inside the probe, once a login
+--
+-- The model the cases hold the probe to is a queue: entries arrive at
+-- one end and leave the other only when the log is full. A read that
+-- lines up with the one before it as a queue step is same or shifted.
+-- One that cannot be a queue step is irregular. A previous read older
+-- than READ_PROBE_FRESH_SECONDS is no baseline at all.
 --
 -- Fixtures: a deposit carries no tab1, as the client sends it. The shared
 -- Helpers.makeTransaction fills `tab1 = tab or 1`, the default that hid
@@ -141,8 +149,9 @@ describe("Bank log read probe (step 2 of #366)", function()
     --------------------------------------------------------------------
 
     describe("lining one read up against the previous one", function()
-        local function align(old, new)
-            return GBL:_AlignLogReads(old, new)
+        --- @param fullLength number|nil the length a full log has, when known
+        local function align(old, new, fullLength)
+            return GBL:_AlignLogReads(old, new, fullLength)
         end
 
         --- n distinct entry keys, named from `first`.
@@ -253,12 +262,49 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals(2, r.new)
         end)
 
-        it("reads irregular only when the reads share entries and line up nowhere (5)", function()
-            -- The limit of the rule: one entry that lines up at an end is a
-            -- shift, whatever else the reads share.
-            local r = align({ "a", "b", "c", "d", "e" }, { "e", "a", "b", "c", "X" })
-            assert.equals("shifted", r.kind)
+        it("reads entries that left a log which was not full as irregular (5)", function()
+            -- Two middle entries swapped and nothing arrived, read three
+            -- seconds apart. The A at each end lines up, so as a shift this
+            -- is four arrivals pushing four entries out of a five-entry
+            -- log. A queue loses entries only when it is full, and logs run
+            -- to 25.
+            local r = align({ "A", "B", "C", "D", "A" }, { "A", "C", "B", "D", "A" }, 25)
+            assert.equals("irregular", r.kind)
             assert.equals(1, r.kept)
+            assert.equals(4, r.gone)
+        end)
+
+        it("cannot tell that reorder from a shift when the log may be full (5)", function()
+            -- The limit of the rule: with no longer log seen, five entries
+            -- may be all a log holds.
+            local r = align({ "A", "B", "C", "D", "A" }, { "A", "C", "B", "D", "A" })
+            assert.equals("shifted", r.kind)
+            local r5 = align({ "A", "B", "C", "D", "A" }, { "A", "C", "B", "D", "A" }, 5)
+            assert.equals("shifted", r5.kind)
+        end)
+
+        it("reads a log that shrank as irregular (5)", function()
+            -- A queue never gets shorter. These line up, at the head.
+            local r = align({ "a", "b", "c", "d" }, { "a", "b" })
+            assert.equals("irregular", r.kind)
+            assert.equals(2, r.kept)
+        end)
+
+        it("reads more arrivals than anything issues between two reads as irregular (5)", function()
+            -- A full log that kept its last entry and gained 24: one entry
+            -- that happens to line up is not a shift.
+            local limit = GBL.READ_PROBE_MAX_ARRIVALS
+            assert.equals(20, limit)
+            local old = run(1, 25)
+            local thin = concat({ "e25" }, run(101, 24))
+            assert.equals("irregular", align(old, thin, 25).kind)
+
+            -- At the limit it is still a shift: a sort issues 15 moves
+            -- between two reads.
+            local busy = concat(run(21, 5), run(201, limit))
+            local r = align(old, busy, 25)
+            assert.equals("shifted", r.kind)
+            assert.equals(limit, r.new)
         end)
 
         it("reads either when the reads line up at both ends (6)", function()
@@ -311,8 +357,9 @@ describe("Bank log read probe (step 2 of #366)", function()
             end
 
             local CAP = 25
+            local limit = GBL.READ_PROBE_MAX_ARRIVALS
             local nextId = 0
-            local trials, shifts, repeats, busyRepeats = 0, 0, 0, 0
+            local trials, shifts, repeats, busyRepeats, tooMany = 0, 0, 0, 0, 0
             for trial = 1, 600 do
                 local distinct = (trial % 2 == 0)
                 local atTail = (trial % 4 < 2)
@@ -341,7 +388,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                     end
                 end
 
-                local r = align(old, queue)
+                local r = align(old, queue, CAP)
                 local label = string.format("trial %d (%s, %s, old=%d, added=%d)",
                     trial, distinct and "distinct" or "repeats",
                     atTail and "tail" or "head", nOld, added)
@@ -350,24 +397,27 @@ describe("Bank log read probe (step 2 of #366)", function()
 
                 local survivors = nOld - math.max(0, nOld + added - CAP)
                 if survivors < 0 then survivors = 0 end
-                -- A queue that still holds one old entry lines up, whatever
-                -- its arrivals repeat: never a reorder.
-                if survivors >= 1 then
+                -- A queue that still holds one old entry lines up as a
+                -- queue step, whatever its arrivals repeat: never a
+                -- reorder, as long as no more arrived than the limit.
+                if survivors >= 1 and added <= limit then
                     assert.is_true(r.kind == "same" or r.kind == "shifted",
                         label .. ": kind=" .. tostring(r.kind))
                     if not distinct and added >= 6 then busyRepeats = busyRepeats + 1 end
                 end
 
                 if distinct and nOld > 0 then
-                    assert.is_true(r.kind ~= "irregular", label)
                     if added == 0 then
                         assert.equals("same", r.kind, label)
-                    elseif survivors >= 1 then
+                    elseif survivors >= 1 and added <= limit then
                         assert.equals("shifted", r.kind, label)
                         assert.equals(added, r.new, label)
                         assert.equals(atTail and "tail" or "head", r.at, label)
                         assert.equals(1, r.fits, label)
                         shifts = shifts + 1
+                    elseif survivors >= 1 then
+                        assert.equals("irregular", r.kind, label)
+                        tooMany = tooMany + 1
                     else
                         assert.equals("gap", r.kind, label)
                     end
@@ -382,6 +432,7 @@ describe("Bank log read probe (step 2 of #366)", function()
             -- Six or more arrivals that repeat earlier entries is where a
             -- shift used to read as a reorder.
             assert.is_true(busyRepeats > 50, "busy histories with repeats: " .. busyRepeats)
+            assert.is_true(tooMany > 5, "histories past the arrival limit: " .. tooMany)
         end)
     end)
 
@@ -553,19 +604,62 @@ describe("Bank log read probe (step 2 of #366)", function()
                     token(visitLine(), "moves"))
             end)
 
-            it("is src when only the source log shows it", function()
+            it("is src when the destination log has had its read and does not show it", function()
                 setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+                rescan()
                 rescan()
                 closeBank()
                 assert.equals("paired:0,late:0,src:1,dst:0,other:0,unjudged:0",
                     token(visitLine(), "moves"))
             end)
 
-            it("is dst when only the destination log shows it", function()
+            it("is dst when the source log has had its read and does not show it", function()
                 setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+                rescan()
                 rescan()
                 closeBank()
                 assert.equals("paired:0,late:0,src:0,dst:1,other:0,unjudged:0",
+                    token(visitLine(), "moves"))
+            end)
+
+            it("is unjudged when the bank closes before the other log has had its read", function()
+                -- Moving an item and closing the window inside one rescan
+                -- is how a person is likely to try this. The destination
+                -- log may show its copy a read later, and there is none.
+                setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:1",
+                    token(visitLine(), "moves"))
+            end)
+
+            it("is unjudged when the other tab does not answer the read after", function()
+                -- The copy waits one read for its partner, and that read
+                -- cannot be judged: the destination tab reads 0 (#336).
+                -- When it answers a read later its own previous read is
+                -- stale, so its copy is unjudged too. No lone src.
+                local second = MockWoW.guildBank.transactionLogs[2]
+                setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
+                rescan()
+                setLog(2, {})
+                rescan()
+                setLog(2, { second[1], mv(A, 200, 10, 1, 2) })
+                rescan()
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:2",
+                    token(visitLine(), "moves"))
+            end)
+
+            it("is unjudged when the tab that showed it does not answer the read after", function()
+                local first = MockWoW.guildBank.transactionLogs[1]
+                setLog(1, { first[1], mv(A, 200, 10, 1, 2) })
+                rescan()
+                setLog(1, {})
+                setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+                rescan()
+                closeBank()
+                assert.equals("paired:0,late:0,src:0,dst:0,other:0,unjudged:2",
                     token(visitLine(), "moves"))
             end)
 
@@ -573,6 +667,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2), dep(A, 105, 2),
                     mv(A, 200, 10, 1, 2) })
                 setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
+                rescan()
                 rescan()
                 closeBank()
                 assert.equals("paired:1,late:0,src:1,dst:0,other:0,unjudged:0",
@@ -628,6 +723,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 rescan()
                 setLog(2, { dep(B, 102, 3), mv(A, 200, 10, 1, 2) })
                 rescan()
+                rescan()
                 closeBank()
                 assert.equals("paired:0,late:0,src:1,dst:1,other:0,unjudged:0",
                     token(visitLine(), "moves"))
@@ -637,6 +733,7 @@ describe("Bank log read probe (step 2 of #366)", function()
                 setLog(1, { dep(A, 101, 5), mv(A, 200, 10, 1, 2) })
                 rescan()
                 setLog(2, { dep(B, 102, 3), mv(A, 201, 10, 1, 2) })
+                rescan()
                 rescan()
                 closeBank()
                 assert.equals("paired:0,late:0,src:1,dst:1,other:0,unjudged:0",
@@ -712,32 +809,32 @@ describe("Bank log read probe (step 2 of #366)", function()
                 reopenBank()
             end)
 
-            it("compares its open read with the first visit's last read", function()
+            it("lines its reads up against nothing from the first visit", function()
+                -- A previous read that old is no baseline: a whole log can
+                -- have turned over since.
                 setLog(1, { dep(B, 102, 3), dep(C, 103, 7) })
                 openRead()
+                MockWoW.serverTime = MockWoW.serverTime + 3
+                setLog(1, { dep(B, 102, 3), dep(C, 103, 7), dep(C, 104, 1) })
+                rescan()
                 closeBank()
 
                 local line = visitLine()
-                assert.equals("1", token(line, "reads"))
+                assert.equals("2", token(line, "reads"))
+                assert.equals("1", token(line, "logs"))
                 assert.equals("1", token(line, "shifted"))
                 assert.equals("1", token(line, "new"))
                 local detail = probeLines(DETAIL)
                 assert.equals(1, #detail)
-                assert.equals("open", token(detail[1], "on"))
+                assert.equals("rescan", token(detail[1], "on"))
                 assert.equals("example", token(detail[1], "why"))
             end)
 
-            it("writes no detail line for a gap after that long", function()
+            it("does not call a log that turned over while the window was closed a gap", function()
                 setLog(1, { dep(A, 111, 1), dep(B, 112, 2) })
                 openRead()
                 closeBank()
-
-                local line = visitLine()
-                assert.equals("1", token(line, "gap"))
-                -- new= counts what arrived in shifted logs. A gap's two
-                -- entries are not known to be new.
-                assert.equals("0", token(line, "new"))
-                assert.equals(0, #probeLines(DETAIL))
+                assert.equals(0, #probeLines("Bank log probe"))
             end)
 
             it("writes a detail line for a gap between two reads seconds apart", function()
@@ -747,62 +844,79 @@ describe("Bank log read probe (step 2 of #366)", function()
                 rescan()
                 closeBank()
 
-                assert.equals("1", token(visitLine(), "gap"))
-                assert.equals("0", token(visitLine(), "new"))
+                local line = visitLine()
+                assert.equals("1", token(line, "gap"))
+                -- new= counts what arrived in shifted logs. A gap's two
+                -- entries are not known to be new.
+                assert.equals("0", token(line, "new"))
                 local detail = probeLines(DETAIL)
                 assert.equals(1, #detail)
                 assert.equals("gap", token(detail[1], "why"))
                 assert.equals("none", token(detail[1], "at"))
             end)
 
-            it("reads a read that lines up nowhere after that long as a gap, whatever it shares", function()
-                -- A whole log can turn over while the window is closed, and
-                -- new entries can repeat old ones. Three seconds after a
-                -- read the same pair is a reorder.
+            it("reads a read that shares entries and lines up nowhere, seconds apart, as irregular", function()
                 local shuffled = { dep(C, 121, 1), dep(A, 101, 5), dep(C, 122, 1),
                     dep(B, 102, 3), dep(C, 123, 1) }
                 setLog(1, shuffled)
-                openRead()
-                closeBank()
-                local line = visitLine()
-                assert.equals("1", token(line, "gap"))
-                assert.equals("0", token(line, "irregular"))
-                assert.equals(0, #probeLines(DETAIL))
-
-                reopenBank()
                 openRead()
                 MockWoW.serverTime = MockWoW.serverTime + 3
                 setLog(1, { dep(A, 101, 5), dep(B, 102, 3) })
                 rescan()
                 closeBank()
-                assert.equals("1", token(visitLine(), "irregular"))
+
+                local line = visitLine()
+                assert.equals("1", token(line, "irregular"))
+                assert.equals("0", token(line, "gap"))
                 local detail = probeLines(DETAIL)
                 assert.equals(1, #detail)
                 assert.equals("irregular", token(detail[1], "why"))
             end)
 
-            it("does not call a tab that answers late a gap on a rescan", function()
+            it("does not call a tab that answers late a gap, or unanswered", function()
                 -- At bank open the tab has not answered and reads 0 (#336).
                 -- Three seconds later it answers with a log that turned
-                -- over while the window was closed. That read is the first
-                -- of this visit for the tab, whichever read it arrives on.
+                -- over while the window was closed. That read is the tab's
+                -- first of the visit, whichever read it arrives on.
                 local turned = { dep(A, 111, 1), dep(B, 112, 2) }
                 setLog(1, {})
                 openRead()
                 MockWoW.serverTime = MockWoW.serverTime + 3
                 setLog(1, turned)
                 rescan()
+                MockWoW.serverTime = MockWoW.serverTime + 3
+                setLog(1, { turned[1], turned[2], dep(C, 113, 1) })
+                rescan()
                 closeBank()
 
                 local line = visitLine()
-                assert.equals("1", token(line, "unanswered"))
-                assert.equals("1", token(line, "gap"))
-                assert.equals(0, #probeLines(DETAIL))
+                assert.equals("0", token(line, "unanswered"))
+                assert.equals("0", token(line, "gap"))
+                assert.equals("1", token(line, "shifted"))
+                assert.equals("1", token(line, "logs"))
+                assert.equals(1, #probeLines(DETAIL))
             end)
         end)
 
+        it("does not call a log that turned over a shift when one old entry repeats at an end (16)", function()
+            -- Ten minutes on, tab 1 holds three new entries, and the last
+            -- is like the old first one: the same raider taking the same
+            -- flask. Lined up against the old read, that is one entry kept
+            -- at the head and a move with no partner. It is not lined up.
+            setLog(1, { dep(A, 101, 5), dep(B, 102, 3) })
+            setLog(2, { dep(B, 105, 2) })
+            openRead()
+            closeBank()
+            MockWoW.serverTime = MockWoW.serverTime + 600
+            reopenBank()
+            setLog(1, { dep(C, 121, 1), mv(A, 200, 10, 2, 1), dep(A, 101, 5) })
+            openRead()
+            closeBank()
+            assert.equals(0, #probeLines("Bank log probe"))
+        end)
+
         describe("a bank reopened within seconds (16)", function()
-            it("is read against the last read as a rescan would be", function()
+            it("is lined up against the last read", function()
                 -- What decides is how long ago the log was last read, not
                 -- which kind of read this is: nothing turns a whole log
                 -- over in five seconds.
@@ -821,22 +935,30 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.equals("open", token(detail[1], "on"))
             end)
 
-            it("stops being that at the limit", function()
+            it("stops being that past the limit", function()
                 local limit = GBL.READ_PROBE_FRESH_SECONDS
-                assert.equals(30, limit)
+                assert.equals(60, limit)
                 setLog(1, { dep(A, 101, 5), dep(B, 102, 3) })
                 openRead()
                 MockWoW.serverTime = MockWoW.serverTime + limit
                 setLog(1, { dep(A, 111, 1), dep(B, 112, 2) })
                 rescan()
-                assert.equals(1, #probeLines(DETAIL), "a read at the limit is still fresh")
+                assert.equals(1, #probeLines(DETAIL), "a read at the limit is still lined up")
 
                 MockWoW.serverTime = MockWoW.serverTime + limit + 1
                 setLog(1, { dep(A, 121, 1), dep(B, 122, 2) })
                 rescan()
+                assert.equals(1, #probeLines(DETAIL), "a read past the limit was lined up")
+
+                -- And it is the baseline for the read after it.
+                MockWoW.serverTime = MockWoW.serverTime + 3
+                setLog(1, { dep(A, 121, 1), dep(B, 122, 2), dep(C, 123, 1) })
+                rescan()
                 closeBank()
-                assert.equals(1, #probeLines(DETAIL), "a read past the limit wrote a detail line")
-                assert.equals("2", token(visitLine(), "gap"))
+                local line = visitLine()
+                assert.equals("1", token(line, "gap"))
+                assert.equals("1", token(line, "shifted"))
+                assert.equals("2", token(line, "logs"))
             end)
         end)
 
@@ -901,8 +1023,8 @@ describe("Bank log read probe (step 2 of #366)", function()
             setLog(3, { dep(C, 105, 2), dep(C, 106, 2), dep(C, 107, 2) })
             openRead()
             -- Tab 1 gains an entry at the head, tab 2 reads the same, and
-            -- tab 3 reads its first two entries swapped. (Three entries:
-            -- two swapped entries alone read as a shift at either end.)
+            -- tab 3 reads its first two entries swapped, so that neither
+            -- end lines up.
             setLog(1, { dep(C, 103, 7), dep(A, 101, 5), dep(B, 102, 3) })
             setLog(3, { dep(C, 106, 2), dep(C, 105, 2), dep(C, 107, 2) })
             rescan()
@@ -914,6 +1036,77 @@ describe("Bank log read probe (step 2 of #366)", function()
             assert.equals("1", token(line, "shifted"))
             assert.equals("1", token(line, "irregular"))
             assert.equals("tail:0,head:1,either:0", token(line, "at"))
+        end)
+
+        describe("a reorder that one repeated entry would hide (18)", function()
+            local was, now
+
+            before_each(function()
+                -- Two middle entries swapped, nothing arrived, and the same
+                -- withdrawal at both ends: each end lines up by one entry.
+                local a = dep(A, 101, 5)
+                local b, c, d = dep(B, 102, 3), dep(C, 103, 7), dep(B, 104, 1)
+                was = { a, b, c, d, a }
+                now = { a, c, b, d, a }
+            end)
+
+            it("is irregular in a log shorter than another this session has shown", function()
+                -- Entries leave a log only when it is full, and tab 1 shows
+                -- that a log holds more than five.
+                local six = {}
+                for i = 1, 6 do six[i] = dep(C, 700 + i, 1) end
+                setLog(1, six)
+                setLog(2, was)
+                openRead()
+                setLog(2, now)
+                rescan()
+                closeBank()
+
+                local line = visitLine()
+                assert.equals("1", token(line, "irregular"))
+                assert.equals("0", token(line, "shifted"))
+                assert.equals("0", token(line, "new"))
+                local detail = probeLines(DETAIL)
+                assert.equals(1, #detail)
+                assert.equals("irregular", token(detail[1], "why"))
+                assert.equals("T2", token(detail[1], "log"))
+                assert.equals("1", token(detail[1], "kept"))
+                assert.equals("ABCDA", token(detail[1], "was"))
+                assert.equals("ACBDA", token(detail[1], "now"))
+            end)
+
+            it("cannot be told from a shift in the longest log seen", function()
+                -- The limit: five entries may be all a log holds, and then
+                -- this is four arrivals pushing four out.
+                setLog(2, was)
+                openRead()
+                setLog(2, now)
+                rescan()
+                closeBank()
+                assert.equals("1", token(visitLine(), "shifted"))
+            end)
+
+            it("holds the money log to the longest money log, not to a tab's", function()
+                -- Two kinds of log, and nothing says they hold the same.
+                local six = {}
+                for i = 1, 6 do six[i] = dep(C, 700 + i, 1) end
+                setLog(1, six)
+                local m1 = Helpers.makeMoneyTransaction("deposit", A, 100, 0)
+                local m2 = Helpers.makeMoneyTransaction("repair", B, 200, 0)
+                local m3 = Helpers.makeMoneyTransaction("deposit", C, 300, 0)
+                Helpers.addMoneyTransactions({ m1, m2, m3 })
+                openRead()
+                -- One left the head and one arrived at the tail of a
+                -- three-entry money log, the longest money log seen.
+                Helpers.addMoneyTransactions({ m2, m3,
+                    Helpers.makeMoneyTransaction("deposit", A, 400, 0) })
+                rescan()
+                closeBank()
+
+                local line = visitLine()
+                assert.equals("1", token(line, "shifted"))
+                assert.equals("0", token(line, "irregular"))
+            end)
         end)
 
         it("gives equal entries equal letters, and no name (19)", function()
@@ -940,7 +1133,7 @@ describe("Bank log read probe (step 2 of #366)", function()
             end
         end)
 
-        it("matches entries on type, player, item id, count and tabs, and on nothing else (19)", function()
+        it("matches entries on type, player, what the link names, count and tabs, and on nothing else (19)", function()
             --- The base deposit with some fields changed.
             local function like(changes)
                 local entry = dep(A, 101, 5)
@@ -1087,8 +1280,8 @@ describe("Bank log read probe (step 2 of #366)", function()
                 assert.equals(budget, #probeLines(DETAIL))
                 local notice = probeLines(BUDGET)
                 assert.equals(1, #notice)
-                assert.equals("Bank log probe budget: " .. budget .. " detail lines spent,"
-                    .. " later reads are counted on the visit line only", notice[1])
+                assert.equals("Bank log probe budget: " .. budget .. " irregular and gap lines"
+                    .. " spent, later ones are counted on the visit line only", notice[1])
                 assert.equals("INFO", levelOf(BUDGET))
                 -- Newest first: the notice directly follows the last detail line.
                 local log = GBL:GetLog("ledger")
